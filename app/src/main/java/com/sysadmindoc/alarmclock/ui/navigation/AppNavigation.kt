@@ -13,14 +13,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Article
-import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.Alarm
-import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Timer
-import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.*
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
@@ -50,7 +46,6 @@ import com.sysadmindoc.alarmclock.ui.alarmedit.AlarmEditScreen
 import com.sysadmindoc.alarmclock.ui.alarmlist.AlarmListScreen
 import com.sysadmindoc.alarmclock.ui.bedtime.BedtimeScreen
 import com.sysadmindoc.alarmclock.ui.components.BottomNavContainer
-import com.sysadmindoc.alarmclock.ui.dashboard.DashboardScreen
 import com.sysadmindoc.alarmclock.ui.onboarding.OnboardingScreen
 import com.sysadmindoc.alarmclock.ui.references.SavedReferencesScreen
 import com.sysadmindoc.alarmclock.ui.stats.StatsScreen
@@ -59,12 +54,9 @@ import com.sysadmindoc.alarmclock.ui.share.SharedAlarmImportScreen
 import com.sysadmindoc.alarmclock.ui.stopwatch.StopwatchScreen
 import com.sysadmindoc.alarmclock.ui.theme.*
 import com.sysadmindoc.alarmclock.ui.timer.TimerScreen
-import com.sysadmindoc.alarmclock.ui.worldclock.WorldClockScreen
-import com.sysadmindoc.alarmclock.ui.news.NewsScreen
 import com.sysadmindoc.alarmclock.util.ReliabilityDoctor
 
 sealed class Screen(val route: String) {
-    data object Dashboard : Screen("dashboard")
     data object AlarmList : Screen("alarm_list")
     data object AlarmEdit : Screen("alarm_edit/{alarmId}") {
         fun createRoute(alarmId: Long) = "alarm_edit/$alarmId"
@@ -77,10 +69,8 @@ sealed class Screen(val route: String) {
     data object Onboarding : Screen("onboarding")
     // The onboarding readiness page opened from Settings; finishing pops back.
     data object ReadinessChecklist : Screen("readiness_checklist")
-    data object WorldClock : Screen("world_clock")
     data object SharedAlarmImport : Screen("shared_alarm_import")
     // v1.8.0
-    data object News : Screen("news")
     // Tags, codes, networks and photos saved for any alarm, opened from Settings.
     data object SavedReferences : Screen("saved_references")
 }
@@ -110,11 +100,8 @@ val bottomNavItems = listOf(
     // hero still reads "Weather", so we shorten just the *nav label* to
     // "Today" (which is also accurate — it's a daily-overview hub with
     // weather + radar + calendar). "Settings" fits at default fontWeight.
-    BottomNavItem(Screen.Dashboard, R.string.nav_today, Icons.Outlined.WbSunny, Icons.Default.WbSunny),
     BottomNavItem(Screen.AlarmList, R.string.nav_alarms, Icons.Outlined.Alarm, Icons.Default.Alarm),
     BottomNavItem(Screen.Timer, R.string.nav_timer, Icons.Outlined.Timer, Icons.Default.Timer),
-    BottomNavItem(Screen.WorldClock, R.string.nav_world, Icons.Outlined.Language, Icons.Default.Language),
-    BottomNavItem(Screen.News, R.string.nav_news, Icons.AutoMirrored.Outlined.Article, Icons.AutoMirrored.Filled.Article),
     BottomNavItem(Screen.Settings, R.string.nav_settings, Icons.Outlined.Settings, Icons.Default.Settings),
 )
 
@@ -125,10 +112,7 @@ private fun visibleBottomNavItems(
     showNews: Boolean,
 ): List<BottomNavItem> = bottomNavItems.filter {
     when (it.screen) {
-        Screen.Dashboard -> showDashboard
         Screen.Timer -> showTimer
-        Screen.WorldClock -> showWorld
-        Screen.News -> showNews
         else -> true
     }
 }
@@ -467,12 +451,6 @@ private fun AppNavHost(
             )
         }
 
-        composable(Screen.Dashboard.route) {
-            DashboardScreen(
-                onOpenAlarms = { navController.navigateToTab(Screen.AlarmList.route) }
-            )
-        }
-
         composable(Screen.AlarmList.route) {
             AlarmListScreen(
                 onAddAlarm = { navController.navigate(Screen.AlarmEdit.createRoute(-1)) },
@@ -538,14 +516,6 @@ private fun AppNavHost(
             StopwatchScreen(
                 onNavigateBack = { navController.popBackStack() }
             )
-        }
-
-        composable(Screen.WorldClock.route) {
-            WorldClockScreen()
-        }
-
-        composable(Screen.News.route) {
-            NewsScreen()
         }
 
         composable(Screen.Settings.route) {

@@ -153,7 +153,7 @@ data class AppSettings(
     // v1.7.1: Bottom-nav visibility — Alarms and Settings always show; the
     // other three tabs can be hidden by users who don't use them.
     val showDashboardTab: Boolean = true,
-    val showTimerTab: Boolean = true,
+    val showTimerTab: Boolean = false,
     val showWorldClockTab: Boolean = true,
     // v1.8.0: Show News tab (RSS feed reader, Google News default).
     val showNewsTab: Boolean = true,
@@ -577,7 +577,7 @@ class PreferencesManager @Inject constructor(
         repeatMissedAlarms = this[Keys.REPEAT_MISSED_ALARMS] ?: true,
         napDefaultMinutes = this[Keys.NAP_DEFAULT_MINUTES] ?: 20,
         showDashboardTab = this[Keys.SHOW_DASHBOARD_TAB] ?: true,
-        showTimerTab = this[Keys.SHOW_TIMER_TAB] ?: true,
+        showTimerTab = this[Keys.SHOW_TIMER_TAB] ?: false,
         showWorldClockTab = this[Keys.SHOW_WORLD_CLOCK_TAB] ?: true,
         showNewsTab = this[Keys.SHOW_NEWS_TAB] ?: true,
         showRadarEmbed = this[Keys.SHOW_RADAR_EMBED] ?: true,

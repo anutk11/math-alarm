@@ -1100,22 +1100,6 @@ internal fun ConnectionsSection(state: SettingsUiState) {
             dataSent = stringResource(R.string.settings_country_code),
             offlineFallback = stringResource(R.string.settings_connection_cached_holidays)
         ))
-        add(ConnectionInfo(
-            name = stringResource(R.string.settings_connection_radar),
-            enabled = state.settings.showRadarEmbed,
-            domain = "embed.windy.com",
-            dataSent = stringResource(R.string.settings_connection_embed_location),
-            offlineFallback = stringResource(R.string.settings_connection_radar_hidden)
-        ))
-        add(ConnectionInfo(
-            name = stringResource(R.string.settings_connection_news),
-            enabled = state.settings.showNewsTab,
-            domain = state.settings.newsFeedUrl
-                .removePrefix("https://").removePrefix("http://")
-                .substringBefore("/").ifBlank { stringResource(R.string.settings_connection_user_configured) },
-            dataSent = stringResource(R.string.settings_connection_feed_data),
-            offlineFallback = stringResource(R.string.settings_connection_empty_feed)
-        ))
         if (state.settings.webhookEnabled) {
             add(ConnectionInfo(
                 name = stringResource(R.string.settings_connection_webhook),

@@ -886,34 +886,10 @@ fun SettingsScreen(
                 description = stringResource(R.string.settings_bottom_navigation_description)
             ) {
                 SettingsToggle(
-                    label = stringResource(R.string.settings_show_today_tab),
-                    checked = state.settings.showDashboardTab,
-                    supportingText = stringResource(R.string.settings_show_today_description),
-                    onToggle = viewModel::toggleShowDashboardTab
-                )
-                SettingsToggle(
                     label = stringResource(R.string.settings_show_timer_tab),
                     checked = state.settings.showTimerTab,
                     supportingText = stringResource(R.string.settings_show_timer_description),
                     onToggle = viewModel::toggleShowTimerTab
-                )
-                SettingsToggle(
-                    label = stringResource(R.string.settings_show_world_tab),
-                    checked = state.settings.showWorldClockTab,
-                    supportingText = stringResource(R.string.settings_show_world_description),
-                    onToggle = viewModel::toggleShowWorldClockTab
-                )
-                SettingsToggle(
-                    label = stringResource(R.string.settings_show_news_tab),
-                    checked = state.settings.showNewsTab,
-                    supportingText = stringResource(R.string.settings_show_news_description),
-                    onToggle = viewModel::toggleShowNewsTab
-                )
-                SettingsToggle(
-                    label = stringResource(R.string.settings_radar_tab),
-                    checked = state.settings.showRadarEmbed,
-                    supportingText = stringResource(R.string.settings_radar_description),
-                    onToggle = viewModel::toggleShowRadarEmbed
                 )
             }
             }
