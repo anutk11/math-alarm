@@ -1,0 +1,670 @@
+package com.sysadmindoc.alarmclock.ui.alarmlist
+
+import com.sysadmindoc.alarmclock.R
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
+import com.sysadmindoc.alarmclock.data.model.Alarm
+import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
+import com.sysadmindoc.alarmclock.data.preferences.isPaused
+import com.sysadmindoc.alarmclock.data.repository.AlarmEventRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.CalendarSkipMarks
+import com.sysadmindoc.alarmclock.domain.CalendarSkipPolicy
+import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
+import com.sysadmindoc.alarmclock.domain.SnoozedAlarmLock
+import com.sysadmindoc.alarmclock.domain.VacationAlarmPolicy
+import com.sysadmindoc.alarmclock.ui.templates.AlarmTemplate
+import com.sysadmindoc.alarmclock.util.AlarmTimeFormatter
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import javax.inject.Inject
+
+enum class AlarmSortOrder { TIME, MANUAL, CREATED, ENABLED_FIRST }
+
+internal fun sortAlarmsForList(alarms: List<Alarm>, sort: AlarmSortOrder): List<Alarm> {
+    return when (sort) {
+        AlarmSortOrder.TIME -> alarms.sortedBy { it.hour * 60 + it.minute }
+        AlarmSortOrder.MANUAL -> alarms.sortedWith(
+            compareBy<Alarm> { it.sortOrder }
+                .thenBy { it.hour * 60 + it.minute }
+                .thenBy { it.id }
+        )
+        AlarmSortOrder.CREATED -> alarms.sortedByDescending { it.id }
+        AlarmSortOrder.ENABLED_FIRST -> alarms.sortedWith(
+            compareByDescending<Alarm> { it.isEnabled }
+                .thenBy { it.hour * 60 + it.minute }
+                .thenBy { it.id }
+        )
+    }
+}
+
+internal fun reorderAlarmIds(
+    visibleIds: List<Long>,
+    movedId: Long,
+    targetId: Long
+): List<Long> {
+    val fromIndex = visibleIds.indexOf(movedId)
+    val targetIndex = visibleIds.indexOf(targetId)
+    if (fromIndex == -1 || targetIndex == -1 || fromIndex == targetIndex) {
+        return visibleIds
+    }
+    return visibleIds.toMutableList().apply {
+        val moved = removeAt(fromIndex)
+        add(targetIndex, moved)
+    }
+}
+
+private data class SelectionSnapshot(
+    val selectedIds: Set<Long>,
+    val isSelectionMode: Boolean,
+    val undoAlarms: List<Alarm>,
+    val selectedGroup: String?,
+    val selectedProfile: String?
+)
+
+data class AlarmListUiState(
+    val alarms: List<Alarm> = emptyList(),
+    val nextAlarm: Alarm? = null,
+    val remainingTime: String = "",
+    val vacationActive: Boolean = false,
+    val sortOrder: AlarmSortOrder = AlarmSortOrder.TIME,
+    val is24HourFormat: Boolean = false,
+    val groups: List<String> = emptyList(),
+    val selectedGroup: String? = null,
+    val profiles: List<String> = emptyList(),
+    val selectedProfile: String? = null,
+    /** What the last delete removed, single or bulk; one Undo restores all of it. */
+    val undoAlarms: List<Alarm> = emptyList(),
+    val selectedIds: Set<Long> = emptySet(),
+    val isSelectionMode: Boolean = false,
+    val napDefaultMinutes: Int = 20,
+    // v1.5.2: Current vacation window bounds surfaced so the list card can
+    // flag individual alarms whose next trigger falls inside it — before
+    // this, the scheduler silently suppressed them while the UI still said
+    // "Next alarm in 3 days". 0/0 = no active window.
+    val vacationStartMillis: Long = 0L,
+    val vacationEndMillis: Long = 0L,
+    /**
+     * When "Pause alarms for N days" is active, the moment it expires. 0 when
+     * not paused. Without this the list only knew that every trigger was 0, so
+     * each card claimed it had to be re-enabled by hand, which is untrue, and
+     * the only Resume control was three screens away in Settings.
+     */
+    val pausedUntilMillis: Long = 0L,
+    /** Alarm id to calendar tag, for alarms whose next ring the tag moved. */
+    val calendarSkips: Map<Long, String> = emptyMap()
+)
+
+@HiltViewModel
+class AlarmListViewModel @Inject constructor(
+    @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
+    private val repository: AlarmRepository,
+    private val scheduler: AlarmScheduler,
+    private val calculator: NextAlarmCalculator,
+    private val preferencesManager: PreferencesManager,
+    private val eventRepository: AlarmEventRepository
+) : ViewModel() {
+
+    /** One-shot events for polished list action feedback. */
+    private val _feedback = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val feedbackEvents: SharedFlow<String> = _feedback.asSharedFlow()
+
+    private val _sortOrder = MutableStateFlow(AlarmSortOrder.TIME)
+    private val _selectedGroup = MutableStateFlow<String?>(null)
+    private val _selectedProfile = MutableStateFlow<String?>(null)
+    private val _undoAlarms = MutableStateFlow<List<Alarm>>(emptyList())
+    private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val _isSelectionMode = MutableStateFlow(false)
+    private var lastSortCycleMillis = 0L
+
+    // Ticker emits every 30s so the remaining-time countdown stays fresh
+    private val ticker = flow {
+        while (true) {
+            emit(Unit)
+            kotlinx.coroutines.delay(30_000L)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Unit)
+
+    val uiState: StateFlow<AlarmListUiState> = combine(
+        repository.observeAll(),
+        repository.observeNextAlarm(),
+        preferencesManager.settings,
+        _sortOrder,
+        combine(ticker, _selectedIds, _isSelectionMode, _undoAlarms, combine(_selectedGroup, _selectedProfile) { g, p -> g to p }) { _, sel, mode, undo, gp ->
+            SelectionSnapshot(sel, mode, undo, gp.first, gp.second)
+        }
+    ) { alarms, nextAlarm, settings, sort, snap ->
+        var filtered = alarms
+        if (!snap.selectedGroup.isNullOrBlank()) {
+            filtered = filtered.filter { it.group == snap.selectedGroup }
+        }
+        if (!snap.selectedProfile.isNullOrBlank()) {
+            filtered = filtered.filter { it.profileName == snap.selectedProfile }
+        }
+
+        val sorted = sortAlarmsForList(filtered, sort)
+
+        // Extract unique groups from all alarms (not filtered), hiding the
+        // empty/default group so the chip row never gets a blank filter.
+        val groups = alarms.map { it.group.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+        val profiles = alarms.map { it.profileName.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+        val now = System.currentTimeMillis()
+
+        AlarmListUiState(
+            alarms = sorted,
+            nextAlarm = nextAlarm,
+            remainingTime = if (nextAlarm != null && nextAlarm.nextTriggerTime > 0) {
+                calculator.formatRemaining(context, nextAlarm.nextTriggerTime)
+            } else "",
+            vacationActive = VacationAlarmPolicy.isActive(settings, now),
+            sortOrder = sort,
+            is24HourFormat = settings.is24HourFormat,
+            groups = groups,
+            selectedGroup = snap.selectedGroup,
+            profiles = profiles,
+            selectedProfile = snap.selectedProfile,
+            undoAlarms = snap.undoAlarms,
+            selectedIds = snap.selectedIds,
+            isSelectionMode = snap.isSelectionMode,
+            napDefaultMinutes = settings.napDefaultMinutes,
+            vacationStartMillis = if (VacationAlarmPolicy.hasConfiguredWindow(settings)) {
+                settings.vacationStartMillis
+            } else 0L,
+            vacationEndMillis = if (VacationAlarmPolicy.hasConfiguredWindow(settings)) {
+                settings.vacationEndMillis
+            } else 0L,
+            pausedUntilMillis = if (settings.isPaused(now)) settings.pauseUntilMillis else 0L,
+            calendarSkips = alarms.mapNotNull { alarm ->
+                calendarSkipTagOf(alarm)?.let { tag -> alarm.id to tag }
+            }.toMap()
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        AlarmListUiState()
+    )
+
+    private fun calendarSkipTagOf(alarm: Alarm): String? {
+        if (!alarm.isEnabled) return null
+        val tag = alarm.skipCalendarTag.trim()
+        if (!CalendarSkipPolicy.isActive(tag)) return null
+        val origin = CalendarSkipMarks.origin(context, alarm.id) ?: return null
+        val stored = alarm.nextTriggerTime
+        return tag.takeIf { stored == 0L || stored > origin }
+    }
+
+    init {
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(3000)
+            val prefs = context.getSharedPreferences("snooze_suggest", android.content.Context.MODE_PRIVATE)
+            val lastSuggestDay = prefs.getString("last_suggest_day", "")
+            val today = java.time.LocalDate.now().toString()
+            if (lastSuggestDay == today) return@launch
+            val alarms = repository.getAll()
+            for (alarm in alarms.filter { it.isEnabled }) {
+                val avg = eventRepository.avgSnoozeCountForAlarm(alarm.id) ?: continue
+                if (avg >= 3.0) {
+                    val label = alarm.label.ifBlank { "%d:%02d".format(alarm.hour, alarm.minute) }
+                    emitFeedback("\"$label\" averages ${avg.toInt()} snoozes. Try moving it 15 minutes later.")
+                    prefs.edit().putString("last_suggest_day", today).apply()
+                    break
+                }
+            }
+        }
+    }
+
+    fun cycleSortOrder() {
+        val now = System.currentTimeMillis()
+        if (now - lastSortCycleMillis < 1_200L) return
+        lastSortCycleMillis = now
+        _sortOrder.value = when (_sortOrder.value) {
+            AlarmSortOrder.TIME -> AlarmSortOrder.MANUAL
+            AlarmSortOrder.MANUAL -> AlarmSortOrder.CREATED
+            AlarmSortOrder.CREATED -> AlarmSortOrder.ENABLED_FIRST
+            AlarmSortOrder.ENABLED_FIRST -> AlarmSortOrder.TIME
+        }
+    }
+
+    fun moveAlarm(
+        movedAlarmId: Long,
+        targetAlarmId: Long,
+        visibleAlarmIds: List<Long>
+    ) {
+        val reorderedIds = reorderAlarmIds(visibleAlarmIds, movedAlarmId, targetAlarmId)
+        if (reorderedIds == visibleAlarmIds) return
+        _sortOrder.value = AlarmSortOrder.MANUAL
+        viewModelScope.launch {
+            repository.updateSortOrders(reorderedIds)
+            emitFeedback("Manual alarm order saved")
+        }
+    }
+
+    fun selectGroup(group: String?) {
+        _selectedGroup.value = group
+    }
+
+    fun selectProfile(profile: String?) {
+        _selectedProfile.value = profile
+    }
+
+    private val _alarmStats = MutableStateFlow<AlarmEventRepository.PerAlarmStats?>(null)
+    val alarmStats: StateFlow<AlarmEventRepository.PerAlarmStats?> = _alarmStats.asStateFlow()
+
+    fun loadAlarmStats(alarmId: Long) {
+        viewModelScope.launch {
+            _alarmStats.value = eventRepository.getPerAlarmStats(alarmId)
+        }
+    }
+
+    fun clearAlarmStats() {
+        _alarmStats.value = null
+    }
+
+    // -- Multi-select --
+
+    fun toggleSelection(alarmId: Long) {
+        val current = _selectedIds.value
+        _selectedIds.value = if (alarmId in current) current - alarmId else current + alarmId
+        _isSelectionMode.value = _selectedIds.value.isNotEmpty()
+    }
+
+    fun selectMany(alarmIds: Set<Long>) {
+        _selectedIds.value = alarmIds
+        _isSelectionMode.value = _selectedIds.value.isNotEmpty()
+    }
+
+    fun clearSelection() {
+        _selectedIds.value = emptySet()
+        _isSelectionMode.value = false
+    }
+
+    fun deleteSelected() {
+        // Taken and cleared before anything suspends, so a second tap on the
+        // still-visible Delete finds nothing left to delete.
+        val ids = _selectedIds.value.toList()
+        if (ids.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch {
+            var refused = false
+            val deleted = ids.mapNotNull { id ->
+                val alarm = repository.getById(id)
+                if (alarm != null && SnoozedAlarmLock.isLocked(context, alarm)) {
+                    refused = true
+                    return@mapNotNull null
+                }
+                scheduler.cancel(id)
+                alarm?.also { repository.delete(it) }
+            }
+            scheduler.syncBedtimeDndRule()
+            if (refused) refuseSnoozedChallenge()
+            if (deleted.isNotEmpty()) {
+                _undoAlarms.update { pending -> pending + deleted.filter { a -> pending.none { it.id == a.id } } }
+            }
+        }
+    }
+
+    fun enableSelected() {
+        viewModelScope.launch {
+            var enabledCount = 0
+            _selectedIds.value.forEach { id ->
+                val alarm = repository.getById(id) ?: return@forEach
+                if (!alarm.isEnabled) {
+                    val nextTrigger = calculator.calculate(alarm)
+                    repository.setEnabled(id, enabled = true, nextTrigger = nextTrigger)
+                    scheduler.schedule(alarm.copy(isEnabled = true, nextTriggerTime = nextTrigger))
+                    enabledCount += 1
+                }
+            }
+            clearSelection()
+            if (enabledCount > 0) {
+                emitFeedback(
+                    if (enabledCount == 1) {
+                        "1 alarm enabled"
+                    } else {
+                        "$enabledCount alarms enabled"
+                    }
+                )
+            }
+        }
+    }
+
+    fun disableSelected() {
+        viewModelScope.launch {
+            val ids = _selectedIds.value.filter { id ->
+                val alarm = repository.getById(id)
+                alarm == null || !SnoozedAlarmLock.isLocked(context, alarm)
+            }
+            val refused = ids.size < _selectedIds.value.size
+            ids.forEach { id ->
+                repository.setEnabled(id, enabled = false, nextTrigger = 0)
+                scheduler.cancel(id)
+            }
+            scheduler.syncBedtimeDndRule()
+            clearSelection()
+            if (refused) refuseSnoozedChallenge()
+            if (ids.isNotEmpty()) {
+                emitFeedback(
+                    if (ids.size == 1) {
+                        "1 alarm paused"
+                    } else {
+                        "${ids.size} alarms paused"
+                    }
+                )
+            }
+        }
+    }
+
+    /** Ends a "Pause alarms for N days" window early and re-arms everything. */
+    fun resumeAlarms() {
+        viewModelScope.launch {
+            preferencesManager.update { it.copy(pauseUntilMillis = 0L) }
+            scheduler.rescheduleAll(forceRecalculate = true)
+        }
+    }
+
+    fun toggleAlarm(alarm: Alarm) {
+        viewModelScope.launch {
+            val newEnabled = !alarm.isEnabled
+            if (newEnabled) {
+                val nextTrigger = calculator.calculate(alarm)
+                repository.setEnabled(alarm.id, enabled = true, nextTrigger = nextTrigger)
+                scheduler.schedule(alarm.copy(isEnabled = true, nextTriggerTime = nextTrigger))
+                emitFeedback("Alarm enabled for ${formatFeedbackTime(nextTrigger)}")
+            } else {
+                if (SnoozedAlarmLock.isLocked(context, alarm)) {
+                    refuseSnoozedChallenge()
+                    return@launch
+                }
+                val lockMinutes = preferencesManager.getCachedSettings().cancellationLockMinutes
+                if (lockMinutes > 0 && alarm.nextTriggerTime > 0) {
+                    val minutesUntilFire = (alarm.nextTriggerTime - System.currentTimeMillis()) / 60_000
+                    if (minutesUntilFire in 0..lockMinutes) {
+                        emitFeedback("Locked. It rings in $minutesUntilFire min. Long-press the switch to override.")
+                        return@launch
+                    }
+                }
+                disableAlarm(alarm)
+            }
+        }
+    }
+
+    fun forceDisableAlarm(alarm: Alarm) {
+        viewModelScope.launch {
+            // Overrides the cancellation lock, never the challenge.
+            if (SnoozedAlarmLock.isLocked(context, alarm)) {
+                refuseSnoozedChallenge()
+                return@launch
+            }
+            disableAlarm(alarm)
+            emitFeedback("Lock overridden, alarm paused")
+        }
+    }
+
+    private suspend fun disableAlarm(alarm: Alarm) {
+        repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
+        scheduler.cancel(alarm.id)
+        scheduler.syncBedtimeDndRule()
+        emitFeedback("Alarm paused")
+    }
+
+    /** False when the delete was refused, so a swiped card can settle back. */
+    fun deleteAlarm(alarm: Alarm): Boolean {
+        if (SnoozedAlarmLock.isLocked(context, alarm)) {
+            refuseSnoozedChallenge()
+            return false
+        }
+        viewModelScope.launch {
+            scheduler.cancel(alarm.id)
+            repository.delete(alarm)
+            scheduler.syncBedtimeDndRule()
+            // Added to a still-pending undo rather than replacing it, so an
+            // earlier delete whose snackbar was cut short stays restorable. A
+            // repeated delete of the same alarm (a double swipe) adds it once.
+            _undoAlarms.update { pending -> if (pending.any { it.id == alarm.id }) pending else pending + alarm }
+        }
+        return true
+    }
+
+    /** Restores everything the last delete removed. A second call finds nothing to restore. */
+    fun undoDelete() {
+        val alarms = _undoAlarms.value
+        if (alarms.isEmpty()) return
+        _undoAlarms.value = emptyList()
+        viewModelScope.launch {
+            alarms.forEach { alarm ->
+                // The ids are still set, so the REPLACE insert brings each alarm back under its old id.
+                val restored = alarm.copy(id = repository.save(alarm))
+                if (restored.isEnabled) {
+                    if (restored.nextTriggerTime > System.currentTimeMillis()) {
+                        scheduler.scheduleAt(restored, restored.nextTriggerTime)
+                    } else {
+                        scheduler.schedule(restored)
+                    }
+                }
+            }
+            scheduler.syncBedtimeDndRule()
+        }
+    }
+
+    fun confirmDelete() {
+        _undoAlarms.value = emptyList()
+    }
+
+    /**
+     * Duplicate an alarm with a new ID, same settings, enabled by default.
+     */
+    fun duplicateAlarm(alarm: Alarm) {
+        viewModelScope.launch {
+            val duplicate = alarm.copy(
+                id = 0,
+                label = if (alarm.label.isBlank()) {
+                    context.getString(R.string.alarmlist_copy)
+                } else {
+                    context.getString(R.string.alarmlist_copy_of, alarm.label)
+                },
+                isEnabled = true,
+                createdAt = System.currentTimeMillis(),
+                nextTriggerTime = 0,
+                sortOrder = 0
+            )
+            val id = repository.save(duplicate)
+            val saved = duplicate.copy(id = id)
+            val nextTrigger = calculator.calculate(saved)
+            repository.updateNextTrigger(id, nextTrigger)
+            scheduler.schedule(saved.copy(nextTriggerTime = nextTrigger))
+            emitFeedback(
+                if (duplicate.label.isBlank()) {
+                    "Alarm duplicated"
+                } else {
+                    "\"${duplicate.label}\" duplicated"
+                }
+            )
+        }
+    }
+
+    /**
+     * Create a quick alarm X minutes from now.
+     * One-shot, no repeat, default settings.
+     */
+    fun createQuickAlarm(minutesFromNow: Int) {
+        viewModelScope.launch {
+            val triggerTime = System.currentTimeMillis() + (minutesFromNow * 60 * 1000L)
+            val instant = Instant.ofEpochMilli(triggerTime)
+            val localTime = instant.atZone(ZoneId.systemDefault()).toLocalTime()
+
+            // Settings > Defaults says it is "the behavior new alarms start
+            // with", and a quick alarm is a new alarm.
+            val defaults = preferencesManager.getCurrentSettings()
+            val alarm = Alarm(
+                hour = localTime.hour,
+                minute = localTime.minute,
+                label = context.getString(R.string.alarmlist_quick_alarm_label, minutesFromNow),
+                isEnabled = true,
+                repeatDays = emptySet(),
+                snoozeDurationMinutes = defaults.defaultSnoozeDuration,
+                gradualVolumeSeconds = defaults.defaultGradualVolume,
+                nextTriggerTime = triggerTime
+            )
+
+            val id = repository.save(alarm)
+            scheduler.scheduleAt(alarm.copy(id = id), triggerTime)
+            emitFeedback("Quick alarm set for ${formatFeedbackTime(triggerTime)}")
+        }
+    }
+
+    /**
+     * Create an alarm from a predefined template.
+     * Templates with hour=0 are treated as relative timers (minute field = minutes from now).
+     */
+    fun createFromTemplate(template: AlarmTemplate) {
+        viewModelScope.launch {
+            val isRelative = template.hour == 0 && template.minute > 0 && template.repeatDays.isEmpty()
+            val templateName = context.getString(template.nameRes)
+
+            // No defaults seeding here: a template states its own snooze,
+            // gradual volume and vibration, which is the point of picking one.
+            val alarm = if (isRelative) {
+                val triggerTime = System.currentTimeMillis() + (template.minute * 60 * 1000L)
+                val instant = Instant.ofEpochMilli(triggerTime)
+                val localTime = instant.atZone(ZoneId.systemDefault()).toLocalTime()
+                Alarm(
+                    hour = localTime.hour,
+                    minute = localTime.minute,
+                    label = templateName,
+                    isEnabled = true,
+                    repeatDays = emptySet(),
+                    gradualVolumeSeconds = template.gradualVolumeSeconds,
+                    vibrationEnabled = template.vibrationEnabled,
+                    vibrationIntensity = template.vibrationIntensity,
+                    snoozeDurationMinutes = template.snoozeDurationMinutes,
+                    challengeType = template.challengeType,
+                    nextTriggerTime = triggerTime
+                )
+            } else {
+                Alarm(
+                    hour = template.hour,
+                    minute = template.minute,
+                    label = templateName,
+                    isEnabled = true,
+                    repeatDays = template.repeatDays,
+                    gradualVolumeSeconds = template.gradualVolumeSeconds,
+                    vibrationEnabled = template.vibrationEnabled,
+                    vibrationIntensity = template.vibrationIntensity,
+                    snoozeDurationMinutes = template.snoozeDurationMinutes,
+                    challengeType = template.challengeType
+                )
+            }
+
+            val id = repository.save(alarm)
+            val saved = alarm.copy(id = id)
+            if (isRelative) {
+                scheduler.scheduleAt(saved, saved.nextTriggerTime)
+            } else {
+                scheduler.schedule(saved)
+            }
+            emitFeedback(
+                if (isRelative) {
+                    context.resources.getQuantityString(
+                        R.plurals.alarmlist_template_starts_in,
+                        template.minute,
+                        templateName,
+                        template.minute
+                    )
+                } else {
+                    context.getString(
+                        R.string.alarmlist_template_scheduled_for,
+                        templateName,
+                        formatTemplateTime(template)
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * Skip the next occurrence of a repeating alarm.
+     * Cancels the current schedule and reschedules for the occurrence after next.
+     */
+    fun skipNextOccurrence(alarm: Alarm) {
+        if (!alarm.isRecurringSchedule) return
+        if (alarm.nextTriggerTime <= 0L) return // No scheduled occurrence to skip
+        if (SnoozedAlarmLock.isLocked(context, alarm)) {
+            refuseSnoozedChallenge()
+            return
+        }
+        viewModelScope.launch {
+            // Record skip event
+            eventRepository.record(
+                AlarmEvent(
+                    alarmId = alarm.id,
+                    alarmLabel = alarm.label,
+                    scheduledTime = alarm.nextTriggerTime,
+                    firedAt = System.currentTimeMillis(),
+                    action = AlarmEvent.ACTION_SKIPPED,
+                    actionAt = System.currentTimeMillis(),
+                    dayOfWeek = java.time.Instant.ofEpochMilli(alarm.nextTriggerTime)
+                        .atZone(java.time.ZoneId.systemDefault()).dayOfWeek.value
+                )
+            )
+
+            // Cancel current and schedule for the one after next
+            scheduler.cancel(alarm.id)
+            val afterSkipTime = java.time.Instant.ofEpochMilli(alarm.nextTriggerTime + 60_000)
+                .atZone(java.time.ZoneId.systemDefault())
+            val afterSkip = calculator.calculate(alarm, afterSkipTime)
+            val updated = alarm.copy(nextTriggerTime = afterSkip)
+            repository.updateNextTrigger(alarm.id, afterSkip)
+            scheduler.scheduleAt(updated, afterSkip)
+
+            val skippedDate = Instant.ofEpochMilli(afterSkip)
+                .atZone(ZoneId.systemDefault())
+                .format(
+                    DateTimeFormatter.ofPattern(
+                        "EEE, MMM d 'at' " + AlarmTimeFormatter.pattern(
+                            preferencesManager.getCachedSettings().is24HourFormat
+                        )
+                    )
+                )
+            emitFeedback("Skipped the next one. Back on $skippedDate")
+        }
+    }
+
+    /** A snoozed alarm that needs a challenge only stops through it (#67). */
+    private fun refuseSnoozedChallenge() {
+        emitFeedback(context.getString(R.string.snoozed_challenge_refused))
+    }
+
+    private fun emitFeedback(message: String) {
+        _feedback.tryEmit(message)
+    }
+
+    private fun formatFeedbackTime(triggerTime: Long): String = AlarmTimeFormatter.format(
+        triggerTime,
+        preferencesManager.getCachedSettings().is24HourFormat
+    )
+
+    private fun formatTemplateTime(template: AlarmTemplate): String {
+        return Instant.ofEpochMilli(
+            System.currentTimeMillis()
+        ).atZone(ZoneId.systemDefault()).withHour(template.hour).withMinute(template.minute)
+            .withSecond(0)
+            .withNano(0)
+            .format(
+                AlarmTimeFormatter.formatter(
+                    preferencesManager.getCachedSettings().is24HourFormat
+                )
+            )
+    }
+}

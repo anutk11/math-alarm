@@ -1,0 +1,78 @@
+Categories:
+  - Time
+License: Apache-2.0
+AuthorName: SysAdminDoc
+AuthorEmail: sysadmindoc@proton.me
+SourceCode: https://github.com/SysAdminDoc/AlarmClockXtreme
+IssueTracker: https://github.com/SysAdminDoc/AlarmClockXtreme/issues
+Changelog: https://github.com/SysAdminDoc/AlarmClockXtreme/blob/main/CHANGELOG.md
+
+AutoName: AlarmClockXtreme
+Summary: Alarm clock with 30 wake-up challenges and exact scheduling
+Description: |-
+  AlarmClockXtreme is an open-source Android alarm clock built for heavy
+  sleepers and shift workers. It also suits people who want more control than
+  the stock clock gives them. Exact scheduling handles the wake-up. Thirty
+  dismiss challenges help make sure you stay awake.
+
+  Set date-specific alarms, group routines into profiles, or use rotating
+  shift patterns. Wake confirmation can ring again if you fall back asleep.
+  Weather, sunrise timing, timers, bedtime tools, local statistics, widgets,
+  and encrypted backups are included.
+  Rotating shift patterns can gate alarms through DDNNO, 4-on-4-off, Panama,
+  DuPont, and Pitman cycles entirely on device.
+
+  No ads, no analytics, no tracking, and no account. The F-Droid
+  flavor excludes the Play-only YouTube downloader, Wear OS Data Layer
+  bridge, Health Connect SDK path, and ML Kit handwriting recognizer.
+  Chronotype estimates store only five local preference answers and derive
+  bedtime/wake timing on device.
+  Pre-sleep factor tags store caffeine/exercise/alcohol/stress flags locally
+  for 30 days and compare them with local restlessness summaries on device.
+  Sonar sleep tracking stores compact movement and loud sleep-sound metadata
+  locally for 30 days and never saves raw audio.
+  Bedtime room-noise baselines store only a quiet/moderate/loud label plus
+  timestamp, exclude that label from backup, and never save raw audio.
+  Crash logs are capped local files in app-private storage, excluded from
+  backups, and never uploaded automatically; they leave the device only if
+  you explicitly export a support bundle.
+
+RepoType: git
+Repo: https://github.com/SysAdminDoc/AlarmClockXtreme.git
+
+Builds:
+  - versionName: 1.15.35
+    versionCode: 137
+    commit: v1.15.35
+    subdir: app
+    gradle:
+      - fdroid
+  - versionName: 1.16.0
+    versionCode: 138
+    commit: v1.16.0
+    subdir: app
+    gradle:
+      - fdroid
+  - versionName: 1.17.0
+    versionCode: 139
+    commit: v1.17.0
+    subdir: app
+    gradle:
+      - fdroid
+
+AntiFeatures:
+  NonFreeNet:
+    en-US: |-
+      Optional features can contact third-party network services, including
+      Open-Meteo weather and air quality, Nager.Date public holidays,
+      api.weather.gov alerts, Windy radar, public RSS feeds, user-configured
+      webhooks, internet radio streams, the Radio Browser station directory,
+      Google Routes with your own API key, a local Philips Hue bridge or
+      IKEA DIRIGERA hub, and an opt-in GitHub release check.
+      Local crash logs do not use network access and are never uploaded by
+      the app.
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 1.17.0
+CurrentVersionCode: 139

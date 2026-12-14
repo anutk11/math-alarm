@@ -1,0 +1,1350 @@
+package com.sysadmindoc.alarmclock.domain
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.work.Constraints
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import com.sysadmindoc.alarmclock.data.model.Alarm
+import com.sysadmindoc.alarmclock.data.preferences.isPaused
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent
+import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.data.repository.CalendarRepository
+import com.sysadmindoc.alarmclock.data.repository.HolidayRepository
+import com.sysadmindoc.alarmclock.data.repository.WeatherRepository
+import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
+import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
+import com.sysadmindoc.alarmclock.receiver.MonthlyReminderReceiver
+import com.sysadmindoc.alarmclock.receiver.SnoozeCountdownReceiver
+import com.sysadmindoc.alarmclock.receiver.WakeConfirmReceiver
+import com.sysadmindoc.alarmclock.receiver.SunriseStartReceiver
+import com.sysadmindoc.alarmclock.service.BedtimeZenRuleManager
+import com.sysadmindoc.alarmclock.service.SmartAlarmService
+import com.sysadmindoc.alarmclock.service.AlarmRuntimeState
+import com.sysadmindoc.alarmclock.service.AlarmService
+import com.sysadmindoc.alarmclock.widget.WidgetUpdater
+import com.sysadmindoc.alarmclock.worker.FireWatchdogPolicy
+import com.sysadmindoc.alarmclock.worker.CalendarAutoAlarmWorker
+import com.sysadmindoc.alarmclock.worker.CalendarSkipWatchWorker
+import com.sysadmindoc.alarmclock.worker.FireWatchdogWorker
+import com.sysadmindoc.alarmclock.worker.HueSunriseNotifications
+import com.sysadmindoc.alarmclock.worker.HueSunriseWorker
+import com.sysadmindoc.alarmclock.worker.WeatherPrefetchWorker
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.abs
+
+@Singleton
+class AlarmScheduler @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val repository: AlarmRepository,
+    private val calculator: NextAlarmCalculator,
+    private val preferencesManager: com.sysadmindoc.alarmclock.data.preferences.PreferencesManager,
+    private val holidayRepository: HolidayRepository,
+    private val alarmIncidentRepository: AlarmIncidentRepository,
+    private val weatherRepository: com.sysadmindoc.alarmclock.data.repository.WeatherRepository,
+    private val calendarRepository: CalendarRepository
+) {
+    private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+    // Refills run one at a time so an older database read can't land after a newer one.
+    private val directBootRefillLock = Mutex()
+    private val directBootRefillScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+            // Best effort: the next full reschedule rebuilds the cache anyway.
+            android.util.Log.e("AlarmScheduler", "Direct Boot cache refill failed", e)
+        }
+    )
+
+    /** The refill started by the last cancel, so tests can wait for it. */
+    @androidx.annotation.VisibleForTesting
+    internal var pendingDirectBootRefill: Job? = null
+
+    companion object {
+        const val EXTRA_ALARM_ID = "alarm_id"
+        const val EXTRA_ALARM_FIRE_ID = "alarm_fire_id"
+        const val EXTRA_SCHEDULED_AT = "scheduled_at"
+        private const val ACTION_ALARM_FIRE = "com.sysadmindoc.alarmclock.ALARM_FIRE"
+        // The countdown stores the end it was given and the scheduler may
+        // nudge a snooze to at least a second out, so match loosely.
+        private const val SNOOZE_COUNTDOWN_MATCH_MILLIS = 2_000L
+
+        private val SNOW_ICE_CODES = setOf(56, 57, 66, 67, 71, 73, 75, 77, 85, 86)
+        fun isSnowOrIceCode(code: Int): Boolean = code in SNOW_ICE_CODES
+    }
+
+    /**
+     * Schedule an alarm using setAlarmClock() for maximum reliability.
+     * Checks vacation mode and holiday skip before scheduling.
+     * Also starts SmartAlarmService window and enqueues HueSunriseWorker if enabled.
+     *
+     * @param notBeforeMillis Floor for the computed occurrence. Used after a
+     * fire/dismiss/skip of a known occurrence so the recomputed trigger can
+     * never land back on that same occurrence — a smart-wake early fire
+     * dismissed at 06:45 for a 07:00 repeating alarm would otherwise
+     * recompute "next" as today's still-future 07:00 and ring again.
+     */
+    suspend fun schedule(
+        alarm: Alarm,
+        requestWidgetUpdate: Boolean = true,
+        notBeforeMillis: Long = 0L
+    ) {
+        val sanitizedAlarm = alarm.sanitized()
+        CalendarSkipMarks.clear(context, sanitizedAlarm.id)
+        if (!sanitizedAlarm.isEnabled) {
+            cancel(sanitizedAlarm.id)
+            return
+        }
+        // Saving it in the editor comes through here, and moving the snoozed
+        // ring to the new time would end it without the challenge. The new
+        // time takes over once the challenge is solved.
+        val snoozedUntil = AlarmRuntimeState.snoozedUntil(context, sanitizedAlarm.id)
+        if (snoozedUntil > System.currentTimeMillis() &&
+            SnoozedAlarmLock.isLocked(context, sanitizedAlarm) &&
+            !isRinging(sanitizedAlarm.id)
+        ) {
+            scheduleAt(sanitizedAlarm, snoozedUntil, requestWidgetUpdate)
+            return
+        }
+        endSnoozeUnlessRinging(sanitizedAlarm.id)
+
+        if (!canScheduleExactAlarms()) {
+            disarm(sanitizedAlarm.id)
+            repository.updateNextTrigger(sanitizedAlarm.id, 0)
+            requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            return
+        }
+
+        // v1.11.6 (roadmap N6): hard-suspend all alarms when the user has
+        // tapped "Pause alarms for N days". Clears any prior PendingIntent
+        // and zeroes nextTrigger so the next-alarm UI surfaces the paused
+        // state. The pause expires naturally; the next reschedule pass
+        // after the timestamp will re-arm the alarm.
+        val currentSettings = preferencesManager.getCurrentSettings()
+        if (currentSettings.isPaused()) {
+            disarm(sanitizedAlarm.id)
+            repository.updateNextTrigger(sanitizedAlarm.id, 0)
+            requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            return
+        }
+
+        var triggerTime = if (notBeforeMillis > System.currentTimeMillis()) {
+            calculator.calculate(
+                sanitizedAlarm,
+                Instant.ofEpochMilli(notBeforeMillis).atZone(ZoneId.systemDefault())
+            )
+        } else {
+            calculator.calculate(sanitizedAlarm)
+        }
+        if (triggerTime <= System.currentTimeMillis()) {
+            disarm(sanitizedAlarm.id)
+            if (sanitizedAlarm.isRecurringSchedule) {
+                repository.updateNextTrigger(sanitizedAlarm.id, 0)
+            } else {
+                repository.setEnabled(sanitizedAlarm.id, enabled = false, nextTrigger = 0)
+            }
+            requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            return
+        }
+        val settings = currentSettings  // already fetched for the pause-state check above
+
+        // Vacation mode skips repeating-alarm occurrences inside the configured
+        // window, then schedules the first occurrence after the window ends.
+        val vacationAdjustment = VacationAlarmPolicy.adjustTrigger(
+            alarm = sanitizedAlarm,
+            initialTriggerTime = triggerTime,
+            settings = settings,
+            calculateFrom = calculator::calculate
+        )
+        triggerTime = vacationAdjustment.triggerTime
+
+        // F13: Holiday auto-skip. Dates are resolved in the alarm's scheduling
+        // zone: a fixed-zone alarm whose local fire time is across midnight
+        // from the device zone would otherwise check the wrong calendar day.
+        if (sanitizedAlarm.skipOnHolidays && settings.holidayAutoSkipEnabled) {
+            val holidayZone = sanitizedAlarm.schedulingZone(ZoneId.systemDefault())
+            if (!sanitizedAlarm.isRecurringSchedule) {
+                // One-shot alarm: if the day is a holiday, don't fire at all.
+                // Store 0, not the suppressed future trigger — a stored future
+                // trigger survives reboot/app-update reschedules (which re-arm
+                // any valid-looking nextTriggerTime without holiday checks)
+                // and the alarm would fire on the holiday after a reboot.
+                val triggerDate = Instant.ofEpochMilli(triggerTime)
+                    .atZone(holidayZone).toLocalDate()
+                if (holidayRepository.isHoliday(triggerDate)) {
+                    disarm(sanitizedAlarm.id)
+                    repository.updateNextTrigger(sanitizedAlarm.id, 0)
+                    requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+                    return
+                }
+            } else {
+                var advanced = advanceTriggerPastHolidays(sanitizedAlarm, triggerTime, holidayZone)
+                if (advanced != null && advanced != triggerTime) {
+                    // Holiday advancement can push the occurrence inside the
+                    // vacation window; re-apply vacation, then clear holidays
+                    // once more from the vacation-adjusted date.
+                    val revacationed = VacationAlarmPolicy.adjustTrigger(
+                        alarm = sanitizedAlarm,
+                        initialTriggerTime = advanced,
+                        settings = settings,
+                        calculateFrom = calculator::calculate
+                    ).triggerTime
+                    if (revacationed != advanced) {
+                        advanced = advanceTriggerPastHolidays(
+                            sanitizedAlarm, revacationed, holidayZone
+                        )
+                    }
+                }
+                if (advanced == null) {
+                    // All candidates were holidays (corrupt data or an unusually
+                    // long public-holiday run): suppress this occurrence rather
+                    // than fire on a holiday. The alarm stays enabled; it
+                    // reschedules once holiday data refreshes or the user re-saves.
+                    disarm(sanitizedAlarm.id)
+                    repository.updateNextTrigger(sanitizedAlarm.id, 0)
+                    requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+                    return
+                }
+                triggerTime = advanced
+            }
+        }
+
+        // Calendar tag skip, shaped like the holiday step: a one-shot alarm on
+        // a tagged day stores 0, a repeating one moves to the next untagged
+        // occurrence. Without calendar access the tag is ignored, so a revoked
+        // permission leaves the alarm ringing instead of silently skipping.
+        val calendarTag = sanitizedAlarm.skipCalendarTag
+        if (CalendarSkipPolicy.isActive(calendarTag) && calendarRepository.hasReadPermission()) {
+            CalendarSkipWatchWorker.watch(context)
+            val calendarZone = sanitizedAlarm.schedulingZone(ZoneId.systemDefault())
+            val calendarOrigin = triggerTime
+            if (!sanitizedAlarm.isRecurringSchedule) {
+                val triggerDate = Instant.ofEpochMilli(triggerTime)
+                    .atZone(calendarZone).toLocalDate()
+                if (isCalendarSkipDay(triggerDate, calendarTag, calendarZone)) {
+                    disarm(sanitizedAlarm.id)
+                    CalendarSkipMarks.set(context, sanitizedAlarm.id, calendarOrigin)
+                    repository.updateNextTrigger(sanitizedAlarm.id, 0)
+                    requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+                    return
+                }
+            } else {
+                var advanced = advanceTriggerPastCalendarTag(
+                    sanitizedAlarm, triggerTime, calendarTag, calendarZone
+                )
+                if (advanced != null && advanced != triggerTime) {
+                    // The new day can fall inside the vacation window or on a
+                    // holiday; settle both, then clear tagged days once more
+                    // from wherever they left it.
+                    var settled: Long? = VacationAlarmPolicy.adjustTrigger(
+                        alarm = sanitizedAlarm,
+                        initialTriggerTime = advanced,
+                        settings = settings,
+                        calculateFrom = calculator::calculate
+                    ).triggerTime
+                    if (settled != null &&
+                        sanitizedAlarm.skipOnHolidays && settings.holidayAutoSkipEnabled
+                    ) {
+                        settled = advanceTriggerPastHolidays(sanitizedAlarm, settled, calendarZone)
+                    }
+                    advanced = if (settled != null && settled != advanced) {
+                        advanceTriggerPastCalendarTag(
+                            sanitizedAlarm, settled, calendarTag, calendarZone
+                        )
+                    } else {
+                        settled
+                    }
+                }
+                if (advanced == null) {
+                    // A month of tagged days (or holidays) in a row: suppress
+                    // rather than ring on one. A calendar change reschedules it.
+                    disarm(sanitizedAlarm.id)
+                    CalendarSkipMarks.set(context, sanitizedAlarm.id, calendarOrigin)
+                    repository.updateNextTrigger(sanitizedAlarm.id, 0)
+                    requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+                    return
+                }
+                if (advanced != calendarOrigin) {
+                    CalendarSkipMarks.set(context, sanitizedAlarm.id, calendarOrigin)
+                }
+                triggerTime = advanced
+            }
+        }
+
+        if (sanitizedAlarm.weatherEarlyMinutes > 0 && triggerTime > 0) {
+            val weatherSettings = preferencesManager.getCurrentSettings()
+            val lat = weatherSettings.lastKnownLatitude
+            val lng = weatherSettings.lastKnownLongitude
+            val haveLocation = lat != 0.0 || lng != 0.0
+            // Only trust cached weather that was fetched for the current location.
+            var weather = weatherRepository.getCachedWeather(
+                latitude = lat.takeIf { haveLocation },
+                longitude = lng.takeIf { haveLocation }
+            )
+            if (weather == null && haveLocation) {
+                weather = weatherRepository.getWeather(lat, lng, weatherSettings.temperatureUnit)
+                    .getOrNull()
+                    ?.response
+            }
+            if (weather != null) {
+                val triggerDate = java.time.Instant.ofEpochMilli(triggerTime)
+                    .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+                val dayIndex = weather.daily?.time?.indexOfFirst { it == triggerDate.toString() } ?: -1
+                if (dayIndex >= 0) {
+                    val code = weather.daily?.weatherCode?.getOrNull(dayIndex)
+                    if (code != null && isSnowOrIceCode(code)) {
+                        // Saving an alarm inside its weather-lead window must
+                        // not produce a past trigger — setAlarmClock() fires a
+                        // past time immediately. Keep at least a minute out.
+                        triggerTime = maxOf(
+                            triggerTime - sanitizedAlarm.weatherEarlyMinutes * 60_000L,
+                            System.currentTimeMillis() + 60_000L
+                        )
+                    }
+                }
+            }
+        }
+
+        val liveTrigger = liveArmTrigger(sanitizedAlarm.id)
+        repository.updateNextTrigger(sanitizedAlarm.id, triggerTime)
+        scheduleAlarmClock(sanitizedAlarm.id, triggerTime, liveTrigger)?.let { kept ->
+            repository.updateNextTrigger(sanitizedAlarm.id, kept)
+        }
+        cacheForDirectBoot(sanitizedAlarm, triggerTime)
+        scheduleSupportingWork(sanitizedAlarm, triggerTime)
+        requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+        syncBedtimeDndRule()
+    }
+
+    /**
+     * Cancel a scheduled alarm and any associated workers/services.
+     *
+     * [keepFollowUps] leaves the guardian and the wake-up check running. They
+     * follow the last ring, not the next one, so a caller that only moves an
+     * alarm to another time mustn't take them down with the old arm.
+     */
+    fun cancel(alarmId: Long, keepFollowUps: Boolean = false) {
+        val wasArmed = isArmed(alarmId)
+        cancelScheduledEntries(alarmId, includeFollowUpWorkers = !keepFollowUps)
+        // A snoozed ring went with the arm, so its countdown goes too.
+        SnoozeCountdownReceiver.cancelFor(
+            context,
+            alarmId,
+            snoozedHere = AlarmRuntimeState.snoozeCount(context, alarmId) > 0
+        )
+        // The occurrence is over, so its snooze tally must not carry into the
+        // next one. A leftover count at or past the cap would otherwise make a
+        // fresh ring open with snooze already withdrawn.
+        AlarmRuntimeState.clear(context, alarmId)
+        CalendarSkipMarks.clear(context, alarmId)
+        WidgetUpdater.requestUpdate(context)
+        // Without this row the incident log only ever says "armed", so an app
+        // closure report would count a deleted alarm as still due. Only a live
+        // arm gets one, or every pass that cancels an alarm already off would
+        // push real rings out of the 100-row log.
+        if (wasArmed) recordCancelled(alarmId)
+    }
+
+    /**
+     * A schedule() works the next time out from the alarm's settings, which
+     * replaces a snoozed ring on the same PendingIntent. The countdown and
+     * the snooze tally of that ring end with it. While the alarm rings, the
+     * tally belongs to the ring, so a reschedule then leaves it alone.
+     */
+    private fun endSnoozeUnlessRinging(alarmId: Long) {
+        if (isRinging(alarmId)) return
+        val snoozed = AlarmRuntimeState.snoozeCount(context, alarmId) > 0
+        SnoozeCountdownReceiver.cancelFor(context, alarmId, snoozedHere = snoozed)
+        AlarmRuntimeState.clear(context, alarmId)
+    }
+
+    private fun isRinging(alarmId: Long): Boolean {
+        val ringing = AlarmService.activeAlarm.get() ?: return false
+        return ringing.alarmId == alarmId && !ringing.isTestRun
+    }
+
+    /**
+     * Takes an alarm off AlarmManager without turning it off (a pause, a
+     * skipped or suppressed occurrence, exact alarms revoked) and logs the
+     * disarm the way [cancel] does. Only an alarm whose PendingIntent was
+     * still registered gets the row, so the passes that keep finding it
+     * disarmed don't fill the 100-row incident log.
+     */
+    private fun disarm(alarmId: Long) {
+        val wasArmed = isArmed(alarmId)
+        cancelScheduledEntries(alarmId)
+        if (wasArmed) recordCancelled(alarmId)
+    }
+
+    /**
+     * True while the alarm's fire PendingIntent is registered. A cancel or a
+     * failed first arm drops it, and so does a failed schedule() or
+     * scheduleAt() (an exact snooze arm included) once the occurrence it held
+     * is on record as gone off. A ring doesn't, and neither does a failed
+     * re-arm that keeps one that may still fire or a failed inexact snooze
+     * arm, so true doesn't mean AlarmManager still holds it.
+     */
+    fun isArmed(alarmId: Long): Boolean = PendingIntent.getBroadcast(
+        context,
+        alarmId.toInt(),
+        Intent(context, AlarmReceiver::class.java).setAction(ACTION_ALARM_FIRE),
+        PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+    ) != null
+
+    private fun recordCancelled(alarmId: Long) = recordScheduleIncident(
+        alarmId = alarmId,
+        fireId = "",
+        triggerTime = 0L,
+        status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+        reasonCode = AlarmIncidentEvent.REASON_CANCELLED
+    )
+
+    /**
+     * Schedule a snoozed alarm to fire after the snooze duration.
+     * @param customMinutes Override snooze duration (null = use alarm's default)
+     */
+    suspend fun scheduleSnooze(alarm: Alarm, customMinutes: Int? = null): Boolean {
+        val minutes = customMinutes ?: alarm.snoozeDurationMinutes
+        val snoozeTime = System.currentTimeMillis() + (minutes * 60 * 1000L)
+        if (!canScheduleExactAlarms()) {
+            // Exact-alarm access was revoked mid-ring. The service has already
+            // recorded and announced the snooze, so silently dropping it is
+            // the worst outcome — arm an inexact wakeup (fires within the Doze
+            // maintenance window) and leave an incident record.
+            val sanitizedAlarm = alarm.sanitized()
+            val fireId = AlarmIncidentEvent.fireIdFor(sanitizedAlarm.id, snoozeTime)
+            repository.updateNextTrigger(sanitizedAlarm.id, snoozeTime)
+            return try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    snoozeTime,
+                    createPendingIntent(sanitizedAlarm.id, snoozeTime, fireId)
+                )
+                recordScheduleIncident(
+                    alarmId = sanitizedAlarm.id,
+                    fireId = fireId,
+                    triggerTime = snoozeTime,
+                    status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                    reasonCode = "SNOOZE_INEXACT_NO_EXACT_PERMISSION"
+                )
+                AlarmRuntimeState.setSnoozedUntil(context, sanitizedAlarm.id, snoozeTime)
+                true
+            } catch (e: Exception) {
+                recordScheduleIncident(
+                    alarmId = sanitizedAlarm.id,
+                    fireId = fireId,
+                    triggerTime = snoozeTime,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "SNOOZE_INEXACT_FAILED_${e.javaClass.simpleName}"
+                )
+                false
+            }
+        }
+        return scheduleAt(alarm, snoozeTime, snoozeArm = true)
+    }
+
+    /**
+     * Schedule a one-off snooze at a user-selected wall-clock time. The target
+     * is stored in the alarm row before returning, so a service restart or
+     * reboot reschedules the same occurrence instead of reverting to the
+     * alarm's normal repeat calculation.
+     */
+    suspend fun scheduleSnoozeAt(alarm: Alarm, snoozeAtMillis: Long): Boolean {
+        val snoozeTime = snoozeAtMillis.coerceAtLeast(System.currentTimeMillis() + 1_000L)
+        if (!canScheduleExactAlarms()) {
+            val sanitizedAlarm = alarm.sanitized()
+            val fireId = AlarmIncidentEvent.fireIdFor(sanitizedAlarm.id, snoozeTime)
+            repository.updateNextTrigger(sanitizedAlarm.id, snoozeTime)
+            return try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    snoozeTime,
+                    createPendingIntent(sanitizedAlarm.id, snoozeTime, fireId)
+                )
+                recordScheduleIncident(
+                    alarmId = sanitizedAlarm.id,
+                    fireId = fireId,
+                    triggerTime = snoozeTime,
+                    status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                    reasonCode = "SNOOZE_AT_INEXACT_NO_EXACT_PERMISSION"
+                )
+                AlarmRuntimeState.setSnoozedUntil(context, sanitizedAlarm.id, snoozeTime)
+                true
+            } catch (e: Exception) {
+                recordScheduleIncident(
+                    alarmId = sanitizedAlarm.id,
+                    fireId = fireId,
+                    triggerTime = snoozeTime,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "SNOOZE_AT_INEXACT_FAILED_${e.javaClass.simpleName}"
+                )
+                false
+            }
+        }
+        return scheduleAt(alarm, snoozeTime, snoozeArm = true)
+    }
+
+    /**
+     * Register a precomputed trigger time without recalculating it.
+     * Useful for snooze, skip-next, quick alarms, and restored exact alarms.
+     *
+     * [snoozeArm] marks the snooze itself. Any other call replaces a live
+     * snoozed ring on the same PendingIntent (the widget's +/-10, a pause, a
+     * restore), so a plain alarm's snooze and countdown end with it, and an
+     * alarm that needs its challenge to stop keeps its snoozed ring where it
+     * is, through a pause too, until the challenge is solved.
+     */
+    suspend fun scheduleAt(
+        alarm: Alarm,
+        triggerTime: Long,
+        requestWidgetUpdate: Boolean = true,
+        snoozeArm: Boolean = false
+    ): Boolean {
+        val sanitizedAlarm = alarm.sanitized()
+        val now = System.currentTimeMillis()
+        val snoozedUntil = AlarmRuntimeState.snoozedUntil(context, sanitizedAlarm.id)
+        val liveSnooze = !snoozeArm && snoozedUntil > now && !isRinging(sanitizedAlarm.id)
+        val keepsSnoozedRing = liveSnooze && SnoozedAlarmLock.isLocked(context, sanitizedAlarm, now)
+        val armAt = if (keepsSnoozedRing) snoozedUntil else triggerTime
+        if (!canScheduleExactAlarms()) {
+            disarm(sanitizedAlarm.id)
+            repository.updateNextTrigger(sanitizedAlarm.id, 0)
+            requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            return false
+        }
+        // v1.11.6 (roadmap N6): respect "Pause alarms" for snooze + quick-add
+        // paths too — snoozing inside a pause window shouldn't sneak past it.
+        // An alarm that needs its challenge to stop is the exception: dropping
+        // its snoozed ring would end it without the challenge.
+        val passesPause = keepsSnoozedRing || (snoozeArm && SnoozeCapPolicy.hasDismissGate(sanitizedAlarm))
+        if (!passesPause && preferencesManager.getCurrentSettings().isPaused()) {
+            disarm(sanitizedAlarm.id)
+            if (liveSnooze) endSnoozeUnlessRinging(sanitizedAlarm.id)
+            repository.updateNextTrigger(sanitizedAlarm.id, 0)
+            requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            return false
+        }
+        if (liveSnooze && !keepsSnoozedRing && triggerTime != snoozedUntil) {
+            endSnoozeUnlessRinging(sanitizedAlarm.id)
+        }
+
+        val liveTrigger = liveArmTrigger(sanitizedAlarm.id)
+        repository.updateNextTrigger(sanitizedAlarm.id, armAt)
+        scheduleAlarmClock(sanitizedAlarm.id, armAt, liveTrigger)?.let { kept ->
+            repository.updateNextTrigger(sanitizedAlarm.id, kept)
+        }
+        cacheForDirectBoot(sanitizedAlarm, armAt)
+        scheduleSupportingWork(sanitizedAlarm, armAt)
+        requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+        // Recorded before the bedtime sync, which tells a snoozed ring from a
+        // new morning by it. Written after, a 12 or 24 hour snooze moved
+        // bedtime to eight hours before the snoozed ring.
+        if (snoozeArm) AlarmRuntimeState.setSnoozedUntil(context, sanitizedAlarm.id, armAt)
+        syncBedtimeDndRule()
+        return true
+    }
+
+    /**
+     * Reschedule all enabled alarms. Called after boot and app update.
+     * Preserves existing future nextTriggerTime (e.g., from skip-next or snooze)
+     * to avoid undoing user actions.
+     */
+    suspend fun rescheduleAll(forceRecalculate: Boolean = false) {
+        rescheduleAllInBatches(forceRecalculate = forceRecalculate)
+    }
+
+    /**
+     * Reschedule enabled alarms in batches so WorkManager recovery paths can
+     * handle large alarm libraries without receiver ANRs or redundant widget
+     * refreshes after every single AlarmManager registration.
+     *
+     * @return number of enabled alarms processed.
+     */
+    suspend fun rescheduleAllInBatches(
+        forceRecalculate: Boolean = false,
+        batchSize: Int = 25
+    ): Int {
+        val now = System.currentTimeMillis()
+        val enabledAlarms = repository.getEnabled()
+        val safeBatchSize = batchSize.coerceAtLeast(1)
+        DirectBootAlarmCache.clear(context)
+        enabledAlarms.chunked(safeBatchSize).forEach { batch ->
+            batch.forEach { alarm ->
+                if (DirectBootAlarmCache.consumeFiredOneShotMarker(context, alarm, now)) {
+                    repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
+                    disarm(alarm.id)
+                    return@forEach
+                }
+                if (!forceRecalculate && alarm.nextTriggerTime > now) {
+                    // Existing future trigger is still valid - just re-register with AlarmManager
+                    scheduleExistingTrigger(
+                        alarm = alarm,
+                        triggerTime = alarm.nextTriggerTime,
+                        requestWidgetUpdate = false
+                    )
+                } else if (forceRecalculate && alarm.nextTriggerTime > now &&
+                    alarm.nextTriggerTime < calculator.calculate(alarm.sanitized())
+                ) {
+                    // A stored trigger earlier than the natural next occurrence
+                    // is a live snooze (or weather/smart early fire). Forced
+                    // recalculation passes — including the automatic dashboard
+                    // location/solar refresh — must not silently un-snooze it.
+                    // Snoozes are epoch-anchored, so they stay correct across
+                    // TIME_SET/TIMEZONE_CHANGED too.
+                    scheduleExistingTrigger(
+                        alarm = alarm,
+                        triggerTime = alarm.nextTriggerTime,
+                        requestWidgetUpdate = false
+                    )
+                } else {
+                    // Needs recalculation (past or unset trigger time)
+                    schedule(alarm, requestWidgetUpdate = false)
+                }
+            }
+            yield()
+        }
+        WidgetUpdater.requestUpdate(context)
+        syncBedtimeDndRule()
+        rearmBedtimeReminder()
+        return enabledAlarms.size
+    }
+
+    /**
+     * Boot, app updates, time and zone changes and exact alarm access all
+     * end up in [rescheduleAllInBatches], and the bedtime reminder lives in
+     * AlarmManager the same way the alarms do.
+     */
+    private suspend fun rearmBedtimeReminder() {
+        try {
+            BedtimeReminderScheduler.rearm(context, preferencesManager.getCurrentSettings())
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("AlarmScheduler", "Bedtime reminder re-arm failed", e)
+        }
+    }
+
+    /**
+     * After a reboot or app update the snooze itself is re-armed from its
+     * stored trigger, but its countdown notification and update alarm are
+     * gone. Brings the countdown back while an enabled alarm is still armed
+     * for the moment it counts down to, and clears it otherwise.
+     */
+    suspend fun restoreSnoozeCountdown() {
+        val endAt = SnoozeCountdownReceiver.pendingEndAt(context)
+        if (endAt <= 0L) return
+        val stillArmed = repository.getEnabled().any { alarm ->
+            abs(alarm.nextTriggerTime - endAt) <= SNOOZE_COUNTDOWN_MATCH_MILLIS && isArmed(alarm.id)
+        }
+        SnoozeCountdownReceiver.restore(context, stillArmed)
+    }
+
+    /**
+     * Internal helper to schedule with AlarmManager at a specific time without recalculating.
+     */
+    private suspend fun scheduleExistingTrigger(
+        alarm: Alarm,
+        triggerTime: Long,
+        requestWidgetUpdate: Boolean = true
+    ) {
+        val sanitizedAlarm = alarm.sanitized()
+        if (!canScheduleExactAlarms()) {
+            disarm(sanitizedAlarm.id)
+            repository.updateNextTrigger(sanitizedAlarm.id, 0)
+            requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            return
+        }
+
+        val settings = preferencesManager.getCurrentSettings()
+        val vacationAdjustment = VacationAlarmPolicy.adjustTrigger(
+            alarm = sanitizedAlarm,
+            initialTriggerTime = triggerTime,
+            settings = settings,
+            calculateFrom = calculator::calculate
+        )
+
+        scheduleAt(
+            alarm = sanitizedAlarm,
+            triggerTime = vacationAdjustment.triggerTime,
+            requestWidgetUpdate = requestWidgetUpdate
+        )
+    }
+
+    /**
+     * After an alarm fires: if repeating, schedule next occurrence.
+     * If one-shot, disable it.
+     *
+     * @param firedScheduledAt The occurrence that just completed (0 when
+     * unknown). For repeating alarms the next occurrence is computed no
+     * earlier than one minute past it: a smart-wake early fire dismissed
+     * before the original minute would otherwise recompute "next" as the
+     * same still-future occurrence and ring again minutes later.
+     * @param wakeCheckRefire The ring that ended was the wake-up check ringing
+     * an earlier occurrence again. A ring of the occurrence that ended last
+     * counts the same way without it.
+     */
+    suspend fun handleAlarmFired(alarmId: Long, firedScheduledAt: Long = 0L, wakeCheckRefire: Boolean = false) {
+        val alarm = repository.getById(alarmId) ?: return
+        // A ring of an occurrence that already ended once, from the wake-up
+        // check or a missed-alarm replay. The service ending it may be a fresh
+        // one that never got the wake-up check's flag, so the occurrence that
+        // ended last is kept on disk. A replay marks its own time before it
+        // starts. The mark is saved once the row is updated, so if the process
+        // dies before that, handling the same ring again still treats it as
+        // the first.
+        val reRing = wakeCheckRefire || (firedScheduledAt > 0L &&
+            AlarmRuntimeState.lastEndedOccurrence(context, alarmId) == firedScheduledAt)
+
+        if (!alarm.isRecurringSchedule) {
+            // The calendar auto-alarm keeps a ring's wake-up check when it moves
+            // its row on to the next meeting, and may re-arm a row whose ring
+            // was missed. When the old occurrence rings again, the row already
+            // holds a newer arm past it, which isn't the one that rang. Only
+            // that case qualifies. A reschedule pass (time or zone change, app
+            // update) also moves a one-shot past its ring while it rings,
+            // calendar row included, and that ring still ends the row here.
+            if (reRing && firedScheduledAt > 0L && alarm.isEnabled &&
+                alarm.profileName == CalendarAutoAlarmWorker.AUTO_PROFILE &&
+                alarm.nextTriggerTime > firedScheduledAt
+            ) {
+                AlarmRuntimeState.setLastEndedOccurrence(context, alarmId, firedScheduledAt)
+                return
+            }
+            // One-shot alarm: disable after firing. Also tear down any still-armed
+            // exact-alarm entry. A normally-fired one-shot's PendingIntent was
+            // already consumed by AlarmManager (this is a no-op), but a smart-wake
+            // *early* fire bypasses that PendingIntent, so without this the original
+            // exact alarm would fire a second time at the unmodified trigger minute.
+            cancelMainScheduledAlarm(alarmId)
+            repository.setEnabled(alarmId, enabled = false, nextTrigger = 0)
+            AlarmRuntimeState.setLastEndedOccurrence(context, alarmId, firedScheduledAt)
+            syncBedtimeDndRule()
+        } else {
+            // Repeating alarm: schedule next occurrence (FLAG_UPDATE_CURRENT
+            // replaces any stale early-fire PendingIntent with the same requestCode).
+            schedule(
+                alarm,
+                notBeforeMillis = if (firedScheduledAt > 0L) firedScheduledAt + 60_000L else 0L
+            )
+            AlarmRuntimeState.setLastEndedOccurrence(context, alarmId, firedScheduledAt)
+        }
+    }
+
+    /**
+     * Cancels the main AlarmManager exact-alarm entry for [alarmId] without
+     * touching the alarm row. Used by [SmartAlarmService] when it fires an alarm
+     * early: the original exact alarm scheduled at the unmodified trigger time is
+     * still armed and would otherwise fire a spurious second time. Safe no-op when
+     * nothing is armed.
+     */
+    fun cancelMainScheduledAlarm(alarmId: Long) {
+        val pendingIntent = createPendingIntent(alarmId)
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+
+    /**
+     * Keeps the app-owned bedtime DND condition aligned with whichever enabled
+     * alarm currently wakes the user next. No-ops unless the user enabled the
+     * Bedtime DND preference and granted notification policy access. Also
+     * moves bedtime to the next alarm when the user asked for that.
+     */
+    suspend fun syncBedtimeDndRule() {
+        // Runs after every arm and disarm, so a bedtime that follows the next
+        // alarm is moved here too. A failure there must never stop an alarm.
+        val settings = try {
+            BedtimeReminderScheduler.followNextAlarm(context, preferencesManager, repository)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("AlarmScheduler", "Bedtime from the next alarm failed", e)
+            preferencesManager.getCurrentSettings()
+        }
+        if (!settings.bedtimeDndEnabled &&
+            !BedtimeZenRuleManager.isPolicyAccessGranted(context)) {
+            return
+        }
+        val nextAlarmTrigger = repository.getNextAlarm()?.nextTriggerTime
+        BedtimeZenRuleManager.syncRule(context, settings, nextAlarmTrigger)
+    }
+
+    /**
+     * Walks a repeating alarm's trigger past consecutive holidays (max 30
+     * candidates, covering multi-week national holiday clusters). Returns null
+     * when every candidate was a holiday — the caller suppresses that occurrence.
+     */
+    private suspend fun advanceTriggerPastHolidays(
+        alarm: Alarm,
+        startTrigger: Long,
+        zone: ZoneId
+    ): Long? {
+        var trigger = startTrigger
+        var attempts = 0
+        while (attempts < 30) {
+            val date = Instant.ofEpochMilli(trigger).atZone(zone).toLocalDate()
+            if (!holidayRepository.isHoliday(date)) return trigger
+            trigger = calculator.calculate(alarm, date.plusDays(1).atStartOfDay(zone))
+            attempts++
+        }
+        val finalDate = Instant.ofEpochMilli(trigger).atZone(zone).toLocalDate()
+        return if (holidayRepository.isHoliday(finalDate)) null else trigger
+    }
+
+    private suspend fun advanceTriggerPastCalendarTag(
+        alarm: Alarm,
+        startTrigger: Long,
+        tag: String,
+        zone: ZoneId
+    ): Long? {
+        var trigger = startTrigger
+        var attempts = 0
+        while (attempts < 30) {
+            val date = Instant.ofEpochMilli(trigger).atZone(zone).toLocalDate()
+            if (!isCalendarSkipDay(date, tag, zone)) return trigger
+            trigger = calculator.calculate(alarm, date.plusDays(1).atStartOfDay(zone))
+            attempts++
+        }
+        val finalDate = Instant.ofEpochMilli(trigger).atZone(zone).toLocalDate()
+        return if (isCalendarSkipDay(finalDate, tag, zone)) null else trigger
+    }
+
+    /** A provider failure reads as "not tagged": a skipped alarm is the worse mistake. */
+    private suspend fun isCalendarSkipDay(date: LocalDate, tag: String, zone: ZoneId): Boolean {
+        val (start, end) = CalendarSkipPolicy.queryWindow(date, zone)
+        val events = withContext(Dispatchers.IO) {
+            calendarRepository.getEventsOverlapping(start, end).getOrNull()
+        } ?: return false
+        return CalendarSkipPolicy.shouldSkip(date, tag, events, zone)
+    }
+
+    /**
+     * Re-runs the calendar skip for every enabled alarm with a tag, after the
+     * calendar changed.
+     *
+     *  - A live snooze (a stored trigger earlier than the natural next
+     *    occurrence) is left alone, as the forced reschedule does.
+     *  - An alarm the calendar moved is recomputed from the trigger it was
+     *    moved from, so removing the tag from the event brings it back.
+     *  - Any other stored future trigger is only checked from where it is: a
+     *    newly tagged day moves it later, but a skip-next or a dismissed early
+     *    fire is never undone by a calendar sync.
+     */
+    suspend fun rescheduleCalendarTaggedAlarms(): Int {
+        val now = System.currentTimeMillis()
+        val tagged = repository.getEnabled()
+            .filter { CalendarSkipPolicy.isActive(it.sanitized().skipCalendarTag) }
+        tagged.forEach { alarm ->
+            val stored = alarm.nextTriggerTime
+            if (stored > now && stored < calculator.calculate(alarm.sanitized())) return@forEach
+            val origin = CalendarSkipMarks.origin(context, alarm.id)
+            val floor = when {
+                origin != null -> if (origin > now) origin - 1 else 0L
+                stored > now -> stored - 1
+                else -> 0L
+            }
+            schedule(alarm, requestWidgetUpdate = false, notBeforeMillis = floor)
+        }
+        if (tagged.isNotEmpty()) WidgetUpdater.requestUpdate(context)
+        return tagged.size
+    }
+
+    private fun canScheduleExactAlarms(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            alarmManager.canScheduleExactAlarms()
+        } else {
+            true
+        }
+    }
+
+    private fun requestWidgetUpdateIfNeeded(requestWidgetUpdate: Boolean) {
+        if (requestWidgetUpdate) {
+            WidgetUpdater.requestUpdate(context)
+        }
+    }
+
+    private suspend fun cacheForDirectBoot(alarm: Alarm, triggerTime: Long) {
+        if (DirectBootAlarmCache.saveIfEarlier(context, alarm, triggerTime)) {
+            refillDirectBootCache(excludingId = alarm.id)
+        }
+    }
+
+    /**
+     * The Direct Boot cache holds one alarm, the next to ring. When that alarm
+     * moves later (a repeating alarm rolling to next week after it rings, or an
+     * edit) or goes away, a different enabled alarm may be next now. Without
+     * this it has no pre-unlock fallback until the next full reschedule.
+     */
+    private suspend fun refillDirectBootCache(excludingId: Long) = directBootRefillLock.withLock {
+        val now = System.currentTimeMillis()
+        repository.getEnabled()
+            .filter { it.id != excludingId && it.nextTriggerTime > now }
+            .minByOrNull { it.nextTriggerTime }
+            ?.let { DirectBootAlarmCache.offerIfEarlier(context, it.sanitized(), it.nextTriggerTime, now) }
+    }
+
+    /**
+     * The time [alarmId]'s registered PendingIntent carries, or null when
+     * there's nothing to keep. Every arm stores its trigger just before it is
+     * set, and a failed re-arm stores the kept time back. isArmed() only sees
+     * that the PendingIntent exists, and nothing cancels it when it fires, so
+     * a stored time already behind us counts as spent once the log shows that
+     * occurrence went off ([AlarmIncidentRepository.firedCount]). Until then
+     * it may still be coming, since the inexact fallback can arrive late. A row saved over since (the editor writes 0)
+     * gives 0, which marks a ring as an unknown occurrence.
+     */
+    private suspend fun liveArmTrigger(alarmId: Long): Long? {
+        if (!isArmed(alarmId)) return null
+        val stored = repository.getById(alarmId)?.nextTriggerTime ?: 0L
+        val spent = stored in 1..System.currentTimeMillis() &&
+            alarmIncidentRepository.firedCount(alarmId, stored) > 0
+        return stored.takeUnless { spent }
+    }
+
+    /**
+     * FLAG_UPDATE_CURRENT hands back the PendingIntent a live arm holds and
+     * writes this attempt's time into it. Left there, the old arm would ring
+     * as the new occurrence and the dismiss would skip that one, so a failed
+     * re-arm puts [kept] back. With nothing to keep, the PendingIntent is
+     * dropped, whether this attempt created it or a ring left it behind, or
+     * isArmed() would read it as armed.
+     */
+    private fun undoFailedArm(pendingIntent: PendingIntent, alarmId: Long, kept: Long?) {
+        if (kept == null) pendingIntent.cancel() else createPendingIntent(alarmId, kept)
+    }
+
+    /**
+     * Returns the time of the arm a failed re-arm kept, which the caller
+     * stores back, or null when this arm was set or there was nothing to keep.
+     * This assumes one call per alarm at a time. Two that overlap can still
+     * restore one's time onto the other's arm.
+     */
+    private fun scheduleAlarmClock(alarmId: Long, triggerTime: Long, liveTrigger: Long?): Long? {
+        DirectBootAlarmCache.cancelScheduledFallback(context, alarmId)
+        val fireId = AlarmIncidentEvent.fireIdFor(alarmId, triggerTime)
+        val showAlarmClockIcon = preferencesManager.getCachedSettings().showAlarmClockIcon
+        recordScheduleIncident(
+            alarmId = alarmId,
+            fireId = fireId,
+            triggerTime = triggerTime,
+            status = AlarmIncidentEvent.STATUS_REQUESTED,
+            reasonCode = if (showAlarmClockIcon) "SET_ALARM_CLOCK" else "SET_EXACT_ALLOW_WHILE_IDLE"
+        )
+        // Checked again just before createPendingIntent registers one: a cancel
+        // since liveArmTrigger leaves no arm to keep.
+        val kept = liveTrigger?.takeIf { isArmed(alarmId) }
+        val pendingIntent = createPendingIntent(alarmId, triggerTime, fireId)
+        // v1.6.3: `canScheduleExactAlarms()` is checked upstream, but the
+        // permission can be revoked between the check and this call (rare but
+        // possible — Settings → "Alarms & reminders" toggle is async). Some
+        // OEMs also throw SecurityException from `setAlarmClock()` even when
+        // the permission appears granted (notably Samsung One UI 6 in
+        // background-restricted state). Fall back to inexact-allow-while-idle
+        // so the alarm still fires within the 1-2 minute Doze window instead
+        // of vanishing silently.
+        try {
+            if (showAlarmClockIcon) {
+                alarmManager.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(triggerTime, createShowIntent(alarmId)),
+                    pendingIntent
+                )
+            } else {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerTime,
+                    pendingIntent
+                )
+            }
+            recordScheduleIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                triggerTime = triggerTime,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = if (showAlarmClockIcon) "SET_ALARM_CLOCK" else "SET_EXACT_ALLOW_WHILE_IDLE"
+            )
+        } catch (e: SecurityException) {
+            android.util.Log.w(
+                "AlarmScheduler",
+                "Preferred alarm registration denied for alarm $alarmId — falling back to inexact",
+                e
+            )
+            try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerTime,
+                    pendingIntent
+                )
+                recordScheduleIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    triggerTime = triggerTime,
+                    status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                    reasonCode = "SET_AND_ALLOW_WHILE_IDLE_AFTER_SECURITY_EXCEPTION"
+                )
+            } catch (e2: Exception) {
+                android.util.Log.e(
+                    "AlarmScheduler",
+                    "Inexact fallback also failed for alarm $alarmId",
+                    e2
+                )
+                undoFailedArm(pendingIntent, alarmId, kept)
+                recordScheduleIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    triggerTime = triggerTime,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "SET_AND_ALLOW_WHILE_IDLE_FAILED_${e2.javaClass.simpleName}"
+                )
+                return kept
+            }
+        } catch (e: Exception) {
+            // Defensive: AlarmManager has been seen to throw RuntimeException on
+            // device-admin policy clamps. Log so users with crash-log access can
+            // diagnose; the WidgetUpdater will still show "no scheduled alarm".
+            android.util.Log.e(
+                "AlarmScheduler",
+                "Unexpected error scheduling alarm $alarmId",
+                e
+            )
+            undoFailedArm(pendingIntent, alarmId, kept)
+            recordScheduleIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                triggerTime = triggerTime,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "SET_ALARM_CLOCK_FAILED_${e.javaClass.simpleName}"
+            )
+            return kept
+        }
+        return null
+    }
+
+    private fun recordScheduleIncident(
+        alarmId: Long,
+        fireId: String,
+        triggerTime: Long,
+        status: String,
+        reasonCode: String
+    ) {
+        alarmIncidentRepository.recordAsync(
+            alarmId = alarmId,
+            fireId = fireId,
+            scheduledAt = triggerTime,
+            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+            status = status,
+            reasonCode = reasonCode,
+            source = "AlarmScheduler"
+        )
+    }
+
+    private suspend fun scheduleSupportingWork(alarm: Alarm, triggerTime: Long) {
+        scheduleSmartAlarmStart(alarm, triggerTime)
+        scheduleHueSunrise(alarm, triggerTime)
+        scheduleFireWatchdog(alarm, triggerTime)
+        scheduleWeatherPrefetch(alarm, triggerTime)
+        // Monthly notice and heads-up (#66). Disarms both for anything else,
+        // so turning monthly off or switching a reminder off takes them down.
+        MonthlyReminderReceiver.sync(context, alarm, triggerTime)
+    }
+
+    /**
+     * Refreshes the forecast half an hour before the ring (#73, #75), once a
+     * network is up. Without it the ringing screen and the spoken announcement
+     * only had whatever the dashboard saved the night before, which is too old
+     * to show by morning. Nothing is queued when weather is off or no location
+     * was ever saved.
+     */
+    private suspend fun scheduleWeatherPrefetch(alarm: Alarm, triggerTime: Long) {
+        val workManager = WorkManager.getInstance(context)
+        if (WeatherRepository.queryFor(preferencesManager.getCurrentSettings()) == null) {
+            workManager.cancelUniqueWork(WeatherPrefetchWorker.uniqueName(alarm.id))
+            return
+        }
+        val delayMs = (triggerTime - WeatherPrefetchWorker.LEAD_MILLIS - System.currentTimeMillis())
+            .coerceAtLeast(0)
+        val inputData = Data.Builder()
+            .putLong(WeatherPrefetchWorker.KEY_ALARM_ID, alarm.id)
+            .putLong(WeatherPrefetchWorker.KEY_TRIGGER_AT, triggerTime)
+            .build()
+        val workRequest = OneTimeWorkRequestBuilder<WeatherPrefetchWorker>()
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .setInputData(inputData)
+            .build()
+        workManager.enqueueUniqueWork(
+            WeatherPrefetchWorker.uniqueName(alarm.id),
+            ExistingWorkPolicy.REPLACE,
+            workRequest
+        )
+    }
+
+    /**
+     * Enqueue a proactive fire-verification check shortly after the scheduled
+     * fire. [FireWatchdogWorker] re-fires the alarm if AlarmManager silently
+     * failed to deliver it. The "repeat missed alarms" opt-in is checked at run
+     * time by the worker, so toggling the setting needs no rescheduling.
+     */
+    private fun scheduleFireWatchdog(alarm: Alarm, triggerTime: Long) {
+        val workManager = WorkManager.getInstance(context)
+        val checkAtMs = triggerTime + FireWatchdogPolicy.WATCHDOG_DELAY_MS
+        val delayMs = (checkAtMs - System.currentTimeMillis()).coerceAtLeast(0)
+        val inputData = Data.Builder()
+            .putLong(FireWatchdogWorker.KEY_ALARM_ID, alarm.id)
+            .putLong(FireWatchdogWorker.KEY_SCHEDULED_AT, triggerTime)
+            .build()
+        val workRequest = OneTimeWorkRequestBuilder<FireWatchdogWorker>()
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setInputData(inputData)
+            .build()
+        workManager.enqueueUniqueWork(
+            FireWatchdogWorker.uniqueName(alarm.id),
+            ExistingWorkPolicy.REPLACE,
+            workRequest
+        )
+    }
+
+    private fun scheduleSmartAlarmStart(alarm: Alarm, triggerTime: Long) {
+        if (!alarm.smartAlarmEnabled || alarm.smartAlarmWindowMinutes <= 0) {
+            cancelSmartAlarmStart(alarm.id)
+            return
+        }
+
+        val windowMs = alarm.smartAlarmWindowMinutes * 60_000L
+        val serviceStartTime = triggerTime - windowMs
+        val delayMs = (serviceStartTime - System.currentTimeMillis()).coerceAtLeast(0)
+        val smartIntent = Intent(context, SmartAlarmService::class.java).apply {
+            action = SmartAlarmService.ACTION_START_SMART
+            putExtra(SmartAlarmService.EXTRA_ALARM_ID, alarm.id)
+            putExtra(SmartAlarmService.EXTRA_TARGET_TIME, triggerTime)
+        }
+        val smartPending = PendingIntent.getForegroundService(
+            context,
+            (alarm.id + 50000).toInt(),
+            smartIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (delayMs == 0L) {
+            // v1.5.1: Android 14+ can refuse startForegroundService() if the
+            // scheduler is invoked from a background-restricted path. Fall
+            // back to AlarmManager — the service will start when the pending
+            // intent fires (one tick later, negligible for a motion-tracking
+            // window that's normally 30 min long).
+            try {
+                context.startForegroundService(smartIntent)
+            } catch (_: Exception) {
+                try {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        System.currentTimeMillis() + 1_000L,
+                        smartPending
+                    )
+                } catch (fallback: Exception) {
+                    android.util.Log.e(
+                        "AlarmScheduler",
+                        "Smart-alarm immediate fallback failed for alarm ${alarm.id}",
+                        fallback
+                    )
+                }
+            }
+        } else {
+            try {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    serviceStartTime,
+                    smartPending
+                )
+            } catch (e: Exception) {
+                android.util.Log.e(
+                    "AlarmScheduler",
+                    "Smart-alarm window registration failed for alarm ${alarm.id}",
+                    e
+                )
+            }
+        }
+    }
+
+    /**
+     * The ramp is anchored to wall-clock time, so a run that starts late
+     * picks up where the sunrise should be rather than starting over.
+     *
+     * Its start rides an exact allow-while-idle alarm rather than delayed
+     * work: Doze holds delayed work until a maintenance window, which on a
+     * phone asleep overnight can come after the alarm, and the ramp is then
+     * skipped (#63). The alarm hands the ramp to expedited work, which Doze
+     * runs straight away.
+     */
+    private fun scheduleHueSunrise(alarm: Alarm, triggerTime: Long) {
+        val workManager = WorkManager.getInstance(context)
+        val workName = HueSunriseWorker.uniqueName(alarm.id)
+        if (!alarm.hueEnabled || alarm.huePreWakeMinutes <= 0) {
+            cancelSunriseStart(alarm.id)
+            workManager.cancelUniqueWork(workName)
+            HueSunriseNotifications.cancel(context, alarm.id)
+            return
+        }
+
+        val rampStart = triggerTime - (alarm.huePreWakeMinutes * 60_000L)
+        val now = System.currentTimeMillis()
+        if (rampStart <= now) {
+            cancelSunriseStart(alarm.id)
+            workManager.enqueueUniqueWork(
+                workName,
+                ExistingWorkPolicy.REPLACE,
+                HueSunriseWorker.request(alarm.id, rampStart, triggerTime)
+            )
+            return
+        }
+
+        // A ramp an earlier schedule queued must not run as well.
+        workManager.cancelUniqueWork(workName)
+        val startIntent = sunriseStartPendingIntent(alarm.id, rampStart, triggerTime)
+        try {
+            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, rampStart, startIntent)
+        } catch (error: SecurityException) {
+            // Exact alarms were taken away. Delayed work may start late, but
+            // it is the best there is until they come back.
+            android.util.Log.w("AlarmScheduler", "Sunrise start alarm refused for alarm ${alarm.id}", error)
+            alarmManager.cancel(startIntent)
+            workManager.enqueueUniqueWork(
+                workName,
+                ExistingWorkPolicy.REPLACE,
+                HueSunriseWorker.request(alarm.id, rampStart, triggerTime, delayMillis = rampStart - now)
+            )
+        }
+    }
+
+    private fun sunriseStartPendingIntent(alarmId: Long, rampStart: Long, rampEnd: Long): PendingIntent =
+        PendingIntent.getBroadcast(
+            context,
+            sunriseStartRequestCode(alarmId),
+            Intent(context, SunriseStartReceiver::class.java).apply {
+                action = SunriseStartReceiver.ACTION_START_SUNRISE
+                putExtra(SunriseStartReceiver.EXTRA_ALARM_ID, alarmId)
+                putExtra(SunriseStartReceiver.EXTRA_RAMP_START, rampStart)
+                putExtra(SunriseStartReceiver.EXTRA_RAMP_END, rampEnd)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun cancelSunriseStart(alarmId: Long) {
+        val pending = PendingIntent.getBroadcast(
+            context,
+            sunriseStartRequestCode(alarmId),
+            Intent(context, SunriseStartReceiver::class.java).apply {
+                action = SunriseStartReceiver.ACTION_START_SUNRISE
+            },
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+        alarmManager.cancel(pending)
+        pending.cancel()
+    }
+
+    private fun sunriseStartRequestCode(alarmId: Long): Int = (alarmId + 60000).toInt()
+
+    private fun cancelScheduledEntries(alarmId: Long, includeFollowUpWorkers: Boolean = false) {
+        val pendingIntent = createPendingIntent(alarmId)
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+        if (DirectBootAlarmCache.removeIfMatches(context, alarmId)) {
+            pendingDirectBootRefill = directBootRefillScope.launch {
+                refillDirectBootCache(excludingId = alarmId)
+            }
+        }
+
+        cancelSmartAlarmStart(alarmId)
+        MonthlyReminderReceiver.cancel(context, alarmId)
+        cancelSunriseStart(alarmId)
+
+        val workManager = WorkManager.getInstance(context)
+        workManager.cancelUniqueWork(HueSunriseWorker.uniqueName(alarmId))
+        // A cancelled continuation never runs, so nothing else would clear the
+        // ongoing "Sunrise in progress" notification.
+        HueSunriseNotifications.cancel(context, alarmId)
+        workManager.cancelUniqueWork(FireWatchdogWorker.uniqueName(alarmId))
+        workManager.cancelUniqueWork(WeatherPrefetchWorker.uniqueName(alarmId))
+        if (includeFollowUpWorkers) {
+            workManager.cancelUniqueWork("guardian_$alarmId")
+            workManager.cancelUniqueWork("wake_confirm_$alarmId")
+            runCatching { WakeConfirmReceiver.cancel(context, alarmId) }
+        }
+    }
+
+    private fun cancelSmartAlarmStart(alarmId: Long) {
+        val smartIntent = Intent(context, SmartAlarmService::class.java).apply {
+            action = SmartAlarmService.ACTION_START_SMART
+        }
+        val smartPending = PendingIntent.getForegroundService(
+            context,
+            (alarmId + 50000).toInt(),
+            smartIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (smartPending != null) {
+            alarmManager.cancel(smartPending)
+            smartPending.cancel()
+        }
+    }
+
+    private fun createPendingIntent(
+        alarmId: Long,
+        triggerTime: Long = 0L,
+        fireId: String = ""
+    ): PendingIntent {
+        val intent = Intent(context, AlarmReceiver::class.java).apply {
+            action = ACTION_ALARM_FIRE
+            putExtra(EXTRA_ALARM_ID, alarmId)
+            putExtra(EXTRA_SCHEDULED_AT, triggerTime)
+            putExtra(EXTRA_ALARM_FIRE_ID, fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, triggerTime) })
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            alarmId.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    /**
+     * The "tap the alarm icon in the status bar" intent used by AlarmClockInfo.
+     * Falls back to an explicit MainActivity launch if the package launch intent
+     * is unavailable (e.g., on devices that strip MAIN/LAUNCHER from system rebuilds).
+     */
+    private fun createShowIntent(alarmId: Long): PendingIntent {
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent().setClassName(
+                context.packageName,
+                "com.sysadmindoc.alarmclock.MainActivity"
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        return PendingIntent.getActivity(
+            context,
+            alarmId.toInt(),
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+}

@@ -1,0 +1,35 @@
+.gradle/
+.kotlin/
+__pycache__/
+build/
+local.properties
+*.iml
+.idea/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.apk
+*.aab
+captures/
+.externalNativeBuild/
+.cxx/
+CLAUDE.md
+ChatGPT*.png
+keystore.properties
+releases/
+
+
+# Markdown files local-only (except README)
+*.md
+!README.md
+Thumbs.db
+
+# AI config
+CODEX_CHANGELOG.md
+AGENTS.md
+.claude/
+.codex/
+.ai/
+PROJECT_CONTEXT.md
+CONTINUATION_PROMPT.md
