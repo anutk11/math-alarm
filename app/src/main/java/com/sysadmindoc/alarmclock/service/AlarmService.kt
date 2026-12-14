@@ -1229,8 +1229,7 @@ class AlarmService : Service() {
         val uri = if (alarm.ringtoneUri.isNotBlank()) {
             runCatching { Uri.parse(alarm.ringtoneUri) }.getOrNull()
         } else {
-            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            defaultToneUri()
         } ?: run {
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_AUDIO,
@@ -1647,6 +1646,27 @@ class AlarmService : Service() {
      * "use phone speakers", or null to keep default routing. Never overrides
      * system-managed hearing-aid / BLE devices.
      */
+    /** צליל שעון שמובנה באפליקציה, למכשירים שאין בהם צליל שעון שאפשר לנגן. */
+    private fun builtInToneUri(): Uri =
+        Uri.parse("android.resource://$packageName/${R.raw.alarm_tone}")
+
+    /**
+     * צליל ברירת המחדל של המכשיר, אם יש כזה ואפשר לפתוח אותו. בנגנים ובמכשירים
+     * מוקטנים לפעמים אין צליל שעון מוגדר בכלל, ואז השעון היה מצלצל בשקט.
+     */
+    private fun defaultToneUri(): Uri {
+        val candidates = listOf(RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_NOTIFICATION, RingtoneManager.TYPE_RINGTONE)
+        for (type in candidates) {
+            val uri = runCatching { RingtoneManager.getActualDefaultRingtoneUri(this, type) }.getOrNull()
+                ?: continue
+            val readable = runCatching {
+                contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (readable) return uri
+        }
+        return builtInToneUri()
+    }
+
     private fun forcedSpeakerDevice(): android.media.AudioDeviceInfo? {
         val usePhoneSpeakers = forceBuiltInSpeakerForFallback ||
             preferencesManager.getCachedSettings().usePhoneSpeakers
@@ -1751,8 +1771,7 @@ class AlarmService : Service() {
         val uri = if (alarm.ringtoneUri.isNotBlank()) {
             runCatching { Uri.parse(alarm.ringtoneUri) }.getOrNull()
         } else {
-            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            defaultToneUri()
         } ?: run {
             // Stripped-down AOSP / managed-profile devices may not report any
             // default ringtone. Don't crash — leave the alarm silent (the
@@ -1850,8 +1869,8 @@ class AlarmService : Service() {
             alarmPlayback = null
             // Fallback to default alarm sound
             try {
-                val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                // הצליל המובנה של האפליקציה: עובד גם במכשירים בלי צלילי מערכת
+                val fallbackUri: Uri? = builtInToneUri()
                 if (fallbackUri != null) {
                     val player = MediaPlayer()
                     val playback = MediaPlayerAlarmPlaybackPlayer(player)
