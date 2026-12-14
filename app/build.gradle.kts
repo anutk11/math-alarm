@@ -35,6 +35,14 @@ android {
     //   keyAlias=...
     //   keyPassword=...
     signingConfigs {
+        // מפתח חתימה קבוע לגרסת הבדיקה, כדי שכל בנייה בגיטהאב תתעדכן מעל
+        // הקודמת במקום לדרוש הסרה. בלי זה כל בנייה מקבלת מפתח חדש.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         create("release") {
             val keystorePropertiesFile = rootProject.file("keystore.properties")
             if (keystorePropertiesFile.exists()) {
