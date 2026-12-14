@@ -13,7 +13,11 @@ import com.sysadmindoc.alarmclock.service.AlarmRuntimeState
  */
 object SnoozedAlarmLock {
 
+    // הנעילה כבויה לבקשת המשתמש: אפשר למחוק, לכבות ולדלג על שעון גם כשהוא בנודניק.
+    private const val ENABLED = false
+
     fun isLocked(context: Context, alarm: Alarm, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (!ENABLED) return false
         if (!SnoozeCapPolicy.hasDismissGate(alarm)) return false
         return AlarmRuntimeState.snoozeCount(context, alarm.id) > 0 ||
             AlarmRuntimeState.snoozedUntil(context, alarm.id) > nowMillis

@@ -53,6 +53,8 @@ import androidx.compose.material.icons.filled.FitnessCenter
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.foundation.border
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -1568,55 +1570,68 @@ fun MazeChallengeView(
     ) {
         ChallengeSupportText(stringResource(R.string.challenge_tap_adjacent_cells_only_reach))
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AppStatusChip(label = stringResource(R.string.challenge_you), icon = Icons.Default.Person, color = AccentBlue)
-            AppStatusChip(label = stringResource(R.string.challenge_start), color = DismissGreen)
-            AppStatusChip(label = stringResource(R.string.challenge_exit), color = AccentRed)
-        }
+        // המבוך מותאם לרוחב המסך כדי שכל השורות, כולל היציאה, ייכנסו גם במסכים קטנים
+        androidx.compose.foundation.layout.BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            val gap = 4.dp
+            val cell = ((maxWidth - gap * (size - 1)) / size).coerceAtMost(48.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                for (row in 0 until size) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        for (col in 0 until size) {
+                            val idx = row * size + col
+                            val isWall = idx in challenge.walls
+                            val isStart = idx == challenge.startPos
+                            val isEnd = idx == challenge.endPos
+                            val isCurrent = idx == currentPos
+                            val isInvalidFlash = idx == invalidFlashIdx
+                            val isReachable = !isWall && !isCurrent && isAdjacent(currentPos, idx)
 
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (row in 0 until size) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (col in 0 until size) {
-                        val idx = row * size + col
-                        val isWall = idx in challenge.walls
-                        val isStart = idx == challenge.startPos
-                        val isEnd = idx == challenge.endPos
-                        val isCurrent = idx == currentPos
-                        val isInvalidFlash = idx == invalidFlashIdx
+                            val bgColor = when {
+                                isInvalidFlash -> AccentRed.copy(alpha = 0.38f)
+                                isCurrent -> AccentBlue
+                                isEnd -> AccentRed
+                                isWall -> Color(0xFF4A5568)
+                                isStart -> DismissGreen.copy(alpha = 0.28f)
+                                else -> SurfaceCard
+                            }
 
-                        val bgColor = when {
-                            isInvalidFlash -> AccentRed.copy(alpha = 0.38f)
-                            isWall -> SurfaceDark
-                            isCurrent -> AccentBlue
-                            isStart -> DismissGreen.copy(alpha = 0.28f)
-                            isEnd -> AccentRed.copy(alpha = 0.42f)
-                            else -> SurfaceCard
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(bgColor)
-                                .clickable(enabled = !isWall) {
-                                    if (!isAdjacent(currentPos, idx)) {
-                                        invalidFlashIdx = idx
-                                    } else {
-                                        onTapCell(idx)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            when {
-                                isCurrent -> Icon(Icons.Default.Person, contentDescription = stringResource(R.string.challenge_position), tint = TextPrimary, modifier = Modifier.size(22.dp))
-                                isStart -> Text(stringResource(R.string.challenge_s), color = DismissGreen, fontWeight = FontWeight.Bold)
-                                isEnd -> Text(stringResource(R.string.challenge_e), color = AccentRed, fontWeight = FontWeight.Bold)
+                            Box(
+                                modifier = Modifier
+                                    .size(cell)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(bgColor)
+                                    .then(
+                                        if (isReachable) Modifier.border(2.dp, AccentBlue.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                        else Modifier
+                                    )
+                                    .clickable(enabled = !isWall) {
+                                        if (!isAdjacent(currentPos, idx)) {
+                                            invalidFlashIdx = idx
+                                        } else {
+                                            onTapCell(idx)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when {
+                                    isCurrent -> Icon(Icons.Default.Person, contentDescription = stringResource(R.string.challenge_position), tint = TextPrimary, modifier = Modifier.size(22.dp))
+                                    isEnd -> Icon(Icons.Default.Flag, contentDescription = stringResource(R.string.challenge_exit), tint = Color.White, modifier = Modifier.size(24.dp))
+                                    isStart -> Text(stringResource(R.string.challenge_s), color = DismissGreen, fontWeight = FontWeight.Bold)
+                                    isWall -> Text("✕", color = Color(0xFF8A94A6), fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppStatusChip(label = stringResource(R.string.challenge_you), icon = Icons.Default.Person, color = AccentBlue)
+            AppStatusChip(label = stringResource(R.string.challenge_exit), icon = Icons.Default.Flag, color = AccentRed)
         }
 
         if (invalidFlashIdx >= 0) {

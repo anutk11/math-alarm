@@ -1464,7 +1464,7 @@
     <string name="challenge_hold_phone_level_face_down">החזק את הטלפון ישר והפוך בתנוחת פלאנק.</string>
     <string name="challenge_start_plank">התחל פלאנק</string>
     <string name="challenge_i_broke_form">שברתי את התנוחה</string>
-    <string name="challenge_tap_adjacent_cells_only_reach">הקש רק על משבצות סמוכות. הגע ליציאה בלי לפגוע בקירות.</string>
+    <string name="challenge_tap_adjacent_cells_only_reach">הקש על משבצת ליד הדמות כדי לזוז (המשבצות המסומנות). המשבצות האפורות עם ✕ הן קירות. הגע לדגל האדום.</string>
     <string name="challenge_s">ה</string>
     <string name="challenge_e">י</string>
     <string name="challenge_reconnect_planned_wi_fi_network">התחבר שוב לרשת ה־Wi-Fi המתוכננת לפני שהכיבוי ייפתח.</string>
