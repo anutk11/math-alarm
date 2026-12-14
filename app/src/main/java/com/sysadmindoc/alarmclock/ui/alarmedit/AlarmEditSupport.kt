@@ -847,6 +847,12 @@ internal fun String.toAlarmChallengeSummary(): String {
         "SPOT_DIFFERENCE" -> R.string.alarm_edit_challenge_difference
         "CHESS_MATE" -> R.string.alarm_edit_challenge_chess
         "RSVP_READING" -> R.string.alarm_edit_challenge_rsvp
+        "DRAG_EASY" -> R.string.alarm_edit_challenge_drag_easy
+        "DRAG_MEDIUM" -> R.string.alarm_edit_challenge_drag_medium
+        "DRAG_HARD" -> R.string.alarm_edit_challenge_drag_hard
+        "BALANCE_EASY" -> R.string.alarm_edit_challenge_balance_easy
+        "BALANCE_MEDIUM" -> R.string.alarm_edit_challenge_balance_medium
+        "BALANCE_HARD" -> R.string.alarm_edit_challenge_balance_hard
         else -> null
     }
     if (resource != null) return stringResource(resource)
@@ -887,6 +893,12 @@ internal fun String.toAlarmChallengeDescription(): String = stringResource(
         "SPOT_DIFFERENCE" -> R.string.alarm_edit_challenge_difference_description
         "CHESS_MATE" -> R.string.alarm_edit_challenge_chess_description
         "RSVP_READING" -> R.string.alarm_edit_challenge_rsvp_description
+        "DRAG_EASY" -> R.string.alarm_edit_challenge_drag_description
+        "DRAG_MEDIUM" -> R.string.alarm_edit_challenge_drag_description
+        "DRAG_HARD" -> R.string.alarm_edit_challenge_drag_description
+        "BALANCE_EASY" -> R.string.alarm_edit_challenge_balance_description
+        "BALANCE_MEDIUM" -> R.string.alarm_edit_challenge_balance_description
+        "BALANCE_HARD" -> R.string.alarm_edit_challenge_balance_description
         else -> R.string.alarm_edit_challenge_default_description
     }
 )

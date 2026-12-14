@@ -2714,4 +2714,26 @@
     <string name="bedtime_reminder_fix_notifications">Turn on notifications</string>
     <string name="bedtime_from_next_alarm">Set bedtime from my next alarm</string>
     <string name="bedtime_from_next_alarm_description">Bedtime follows your next alarm, minus your sleep goal.</string>
+
+    <!-- אתגרי גרירה ומאזניים -->
+    <string name="firing_challenge_drag_title">גרור את התשובה</string>
+    <string name="firing_challenge_drag_support">גרור את המספר הנכון אל המשבצת הריקה.</string>
+    <string name="firing_challenge_drag_status">טעות מחליפה את השאלה בשאלה חדשה.</string>
+    <string name="firing_challenge_balance_title">אזן את המאזניים</string>
+    <string name="firing_challenge_balance_support">הנח משקולות בצד ימין עד שיהיה שווה לצד שמאל.</string>
+    <string name="firing_challenge_balance_status">גרור משקולות לצלחת הימנית.</string>
+    <string name="challenge_drag_support">גרור את התשובה הנכונה אל המשבצת. מספיק לשחרר לידה.</string>
+    <string name="challenge_balance_support">גרור משקולות לצלחת הימנית עד שהמאזניים מאוזנים.</string>
+    <string name="challenge_balance_sum">בצד ימין: %1$d</string>
+    <string name="challenge_balance_too_heavy">(כבד מדי)</string>
+    <string name="challenge_balance_undo">בטל אחרונה</string>
+    <string name="challenge_balance_clear">רוקן</string>
+    <string name="alarm_edit_challenge_drag_easy">גרירה (קל)</string>
+    <string name="alarm_edit_challenge_drag_medium">גרירה (בינוני)</string>
+    <string name="alarm_edit_challenge_drag_hard">גרירה (קשה)</string>
+    <string name="alarm_edit_challenge_balance_easy">מאזניים (קל)</string>
+    <string name="alarm_edit_challenge_balance_medium">מאזניים (בינוני)</string>
+    <string name="alarm_edit_challenge_balance_hard">מאזניים (קשה)</string>
+    <string name="alarm_edit_challenge_drag_description">גוררים את התוצאה הנכונה של תרגיל אל משבצת ריקה.</string>
+    <string name="alarm_edit_challenge_balance_description">מאזנים את המאזניים בעזרת משקולות.</string>
 </resources>

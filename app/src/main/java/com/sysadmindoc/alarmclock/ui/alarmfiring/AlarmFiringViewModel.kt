@@ -373,6 +373,10 @@ class AlarmFiringViewModel @Inject constructor(
                         when (type) {
                             ChallengeType.MATH_EASY -> ChallengeType.MATH_MEDIUM
                             ChallengeType.MATH_MEDIUM -> ChallengeType.MATH_HARD
+                            ChallengeType.DRAG_EASY -> ChallengeType.DRAG_MEDIUM
+                            ChallengeType.DRAG_MEDIUM -> ChallengeType.DRAG_HARD
+                            ChallengeType.BALANCE_EASY -> ChallengeType.BALANCE_MEDIUM
+                            ChallengeType.BALANCE_MEDIUM -> ChallengeType.BALANCE_HARD
                             else -> type
                         }
                     }
@@ -604,6 +608,30 @@ class AlarmFiringViewModel @Inject constructor(
                 totalWrongAttempts = _uiState.value.totalWrongAttempts + 1
             )
         }
+    }
+
+    // גרירה: תשובה שגויה מחליפה את כל השאלה, כדי שאי אפשר יהיה לנחש
+    fun submitDragAnswer(value: Int) {
+        val current = _uiState.value.challenge as? Challenge.DragAnswerChallenge ?: return
+        if (value == current.answer) {
+            proceedToNextChallenge()
+        } else {
+            val fresh = generateSequence { ChallengeGenerator.generate(current.type) as? Challenge.DragAnswerChallenge }
+                .take(5)
+                .firstOrNull { it.expression != current.expression }
+                ?: current
+            _uiState.value = _uiState.value.copy(
+                challenge = fresh,
+                wrongAttempts = _uiState.value.wrongAttempts + 1,
+                totalWrongAttempts = _uiState.value.totalWrongAttempts + 1
+            )
+        }
+    }
+
+    // מאזניים: המסך מודיע כשהמשקל שווה
+    fun onBalanceSolved() {
+        if (_uiState.value.challenge !is Challenge.BalanceChallenge) return
+        proceedToNextChallenge()
     }
 
     private fun freshMathProblem(current: Challenge.MathChallenge): Challenge.MathChallenge =

@@ -229,7 +229,13 @@ data class Alarm(
             "CHESS_MATE",
             "RSVP_READING",
             "PUSH_UP",
-            "PLANK_HOLD"
+            "PLANK_HOLD",
+            "DRAG_EASY",
+            "DRAG_MEDIUM",
+            "DRAG_HARD",
+            "BALANCE_EASY",
+            "BALANCE_MEDIUM",
+            "BALANCE_HARD"
         )
         private val VALID_VIBRATION_PATTERNS = setOf(
             "default",

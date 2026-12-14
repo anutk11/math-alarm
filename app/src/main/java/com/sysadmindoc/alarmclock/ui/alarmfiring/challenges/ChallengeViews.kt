@@ -153,6 +153,10 @@ fun MathChallengeView(
         ) {
             Text(
                 text = challenge.expression,
+                // התרגיל תמיד משמאל לימין, גם כשהטלפון בעברית
+                style = androidx.compose.ui.text.TextStyle(
+                    textDirection = androidx.compose.ui.text.style.TextDirection.Ltr
+                ),
                 color = if (wrongFlash) AccentRed else TextPrimary,
                 fontSize = 36.sp,
                 fontWeight = FontWeight.Bold,

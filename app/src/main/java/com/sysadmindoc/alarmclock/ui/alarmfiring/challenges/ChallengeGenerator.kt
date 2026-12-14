@@ -36,11 +36,33 @@ enum class ChallengeType {
     CHESS_MATE,      // v1.15.9: Pick the mate-in-1 move from a small puzzle
     RSVP_READING,    // v1.15.9: Rapid serial visual presentation reading check
     PUSH_UP,         // v1.15.0: Push-up challenge — accelerometer-based push-up detection
-    PLANK_HOLD       // v1.15.0: Plank hold challenge — hold the phone level for N seconds
+    PLANK_HOLD,      // v1.15.0: Plank hold challenge — hold the phone level for N seconds
+    DRAG_EASY,       // גרירת התשובה הנכונה למשבצת — קל
+    DRAG_MEDIUM,     // גרירה — בינוני
+    DRAG_HARD,       // גרירה — קשה
+    BALANCE_EASY,    // מאזניים — קל
+    BALANCE_MEDIUM,  // מאזניים — בינוני
+    BALANCE_HARD     // מאזניים — קשה
 }
 
 sealed class Challenge {
     abstract val type: ChallengeType
+
+    // גרירת התשובה הנכונה מתוך כמה אפשרויות צפות אל משבצת ריקה
+    data class DragAnswerChallenge(
+        override val type: ChallengeType,
+        val expression: String,
+        val answer: Int,
+        val choices: List<Int>
+    ) : Challenge()
+
+    // מאזניים: גוררים משקולות לצלחת הימנית עד שהמשקל שווה לצד השמאלי
+    data class BalanceChallenge(
+        override val type: ChallengeType,
+        val leftLabel: String,
+        val target: Int,
+        val weights: List<Int>
+    ) : Challenge()
 
     data class MathChallenge(
         override val type: ChallengeType,
@@ -425,6 +447,12 @@ object ChallengeGenerator {
             puzzle = CHESS_MATE_PUZZLES.random()
         )
         ChallengeType.RSVP_READING -> generateRsvpReading()
+        ChallengeType.DRAG_EASY,
+        ChallengeType.DRAG_MEDIUM,
+        ChallengeType.DRAG_HARD -> DragBalanceGenerator.drag(type)
+        ChallengeType.BALANCE_EASY,
+        ChallengeType.BALANCE_MEDIUM,
+        ChallengeType.BALANCE_HARD -> DragBalanceGenerator.balance(type)
         ChallengeType.PUSH_UP -> Challenge.PushUpChallenge(requiredPushUps = 10)
         ChallengeType.PLANK_HOLD -> Challenge.PlankHoldChallenge(requiredSeconds = 30)
     }
