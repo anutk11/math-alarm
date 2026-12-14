@@ -96,6 +96,10 @@
 
     <!-- Manufacturer Battery Killer Detection + Spotify ringtone visibility (Android 11+) -->
     <queries>
+        <!-- זיהוי דיבור: בלי זה, באנדרואיד 11 ומעלה האפליקציה לא מוצאת את שירות הזיהוי -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
         <package android:name="com.samsung.android.lool" />
         <package android:name="com.miui.securitycenter" />
         <package android:name="com.huawei.systemmanager" />
