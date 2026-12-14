@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -154,6 +155,25 @@ fun RingtonePickerSheet(
             folderStatus = folderAddedText
         }.onFailure {
             folderStatus = folderLostText
+        }
+    }
+
+    // בחירת קובץ שמע בודד מהמכשיר. שומרים הרשאת קריאה קבועה, כדי שהשעון
+    // יוכל לנגן את הקובץ גם אחרי הפעלה מחדש של הטלפון.
+    val fileFailedText = stringResource(R.string.ringtone_file_failed)
+    val fileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }.onSuccess {
+            onSelect(uri.toString())
+        }.onFailure {
+            folderStatus = fileFailedText
         }
     }
 
@@ -299,6 +319,22 @@ fun RingtonePickerSheet(
                     )
                     Spacer(modifier = Modifier.size(6.dp))
                     Text(stringResource(R.string.ringtone_folder), fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { fileLauncher.launch(arrayOf("audio/*")) },
+                    modifier = Modifier.weight(1f),
+                    shape = AppButtonShape,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.primary
+                    )
+                ) {
+                    Icon(
+                        Icons.Default.AudioFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(stringResource(R.string.ringtone_file), fontWeight = FontWeight.SemiBold)
                 }
                 if (youTubeAvailable) {
                     OutlinedButton(

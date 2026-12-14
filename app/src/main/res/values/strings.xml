@@ -2760,4 +2760,6 @@
     <string name="alarm_edit_challenge_voice_math_medium">תרגיל בקול (בינוני)</string>
     <string name="alarm_edit_challenge_voice_math_hard">תרגיל בקול (קשה)</string>
     <string name="alarm_edit_challenge_voice_math_description">אומרים את התוצאה בקול בעברית, או מקלידים.</string>
+    <string name="ringtone_file">From file</string>
+    <string name="ringtone_file_failed">Couldn’t keep access to that file. Pick it again, or use From folder.</string>
 </resources>
