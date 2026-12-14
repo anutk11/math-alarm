@@ -1544,7 +1544,7 @@ private val AppLanguageOption.labelRes: Int
     get() = when (this) {
         AppLanguageOption.SYSTEM_DEFAULT -> R.string.settings_language_system_default
         AppLanguageOption.ENGLISH -> R.string.settings_language_english
-        AppLanguageOption.JAPANESE -> R.string.settings_language_japanese
+        AppLanguageOption.HEBREW -> R.string.settings_language_hebrew
     }
 
 @Composable

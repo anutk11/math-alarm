@@ -8,8 +8,8 @@ import androidx.annotation.RequiresApi
 
 internal enum class AppLanguageOption(val languageTag: String?) {
     SYSTEM_DEFAULT(null),
-    ENGLISH("en"),
-    JAPANESE("ja")
+    HEBREW("he"),
+    ENGLISH("en")
 }
 
 internal object AppLanguageManager {
@@ -31,6 +31,7 @@ internal object AppLanguageManager {
             .trim()
             .substringBefore('-')
             .lowercase()
+            .let { if (it == "iw") "he" else it }
         return AppLanguageOption.entries.firstOrNull { it.languageTag == firstLanguage }
             ?: AppLanguageOption.SYSTEM_DEFAULT
     }
