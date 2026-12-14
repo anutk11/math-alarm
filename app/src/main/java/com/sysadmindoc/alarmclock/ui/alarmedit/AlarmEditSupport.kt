@@ -853,6 +853,9 @@ internal fun String.toAlarmChallengeSummary(): String {
         "BALANCE_EASY" -> R.string.alarm_edit_challenge_balance_easy
         "BALANCE_MEDIUM" -> R.string.alarm_edit_challenge_balance_medium
         "BALANCE_HARD" -> R.string.alarm_edit_challenge_balance_hard
+        "VOICE_MATH_EASY" -> R.string.alarm_edit_challenge_voice_math_easy
+        "VOICE_MATH_MEDIUM" -> R.string.alarm_edit_challenge_voice_math_medium
+        "VOICE_MATH_HARD" -> R.string.alarm_edit_challenge_voice_math_hard
         else -> null
     }
     if (resource != null) return stringResource(resource)
@@ -899,6 +902,9 @@ internal fun String.toAlarmChallengeDescription(): String = stringResource(
         "BALANCE_EASY" -> R.string.alarm_edit_challenge_balance_description
         "BALANCE_MEDIUM" -> R.string.alarm_edit_challenge_balance_description
         "BALANCE_HARD" -> R.string.alarm_edit_challenge_balance_description
+        "VOICE_MATH_EASY" -> R.string.alarm_edit_challenge_voice_math_description
+        "VOICE_MATH_MEDIUM" -> R.string.alarm_edit_challenge_voice_math_description
+        "VOICE_MATH_HARD" -> R.string.alarm_edit_challenge_voice_math_description
         else -> R.string.alarm_edit_challenge_default_description
     }
 )

@@ -2736,4 +2736,28 @@
     <string name="alarm_edit_challenge_balance_hard">מאזניים (קשה)</string>
     <string name="alarm_edit_challenge_drag_description">גוררים את התוצאה הנכונה של תרגיל אל משבצת ריקה.</string>
     <string name="alarm_edit_challenge_balance_description">מאזנים את המאזניים בעזרת משקולות.</string>
+
+    <!-- תרגיל קולי בעברית -->
+    <string name="firing_challenge_voice_math_title">אמור את התשובה</string>
+    <string name="firing_challenge_voice_math_support">אמור את התוצאה בקול בעברית, או הקלד אותה.</string>
+    <string name="firing_challenge_voice_math_status">לחץ על הכפתור ואמור את המספר.</string>
+    <string name="voice_math_support">לחץ ואמור את התוצאה בקול, או הקלד אותה למטה.</string>
+    <string name="voice_math_wrong_new_question">לא נכון. הנה תרגיל חדש.</string>
+    <string name="voice_math_speak">אמור את התשובה</string>
+    <string name="voice_math_stop">סיים להקשיב</string>
+    <string name="voice_math_listening">מקשיב…</string>
+    <string name="voice_math_heard">שמעתי: %1$s</string>
+    <string name="voice_math_not_a_number">שמעתי "%1$s" אבל לא זיהיתי מספר. נסה שוב.</string>
+    <string name="voice_math_no_match">לא שמעתי מספר. נסה שוב או הקלד.</string>
+    <string name="voice_math_no_hebrew">זיהוי דיבור בעברית לא זמין במכשיר. אפשר להוריד עברית בהגדרות הזיהוי של גוגל, או להקליד.</string>
+    <string name="voice_math_network">הזיהוי צריך חיבור לאינטרנט. הקלד את התשובה.</string>
+    <string name="voice_math_mic_denied">אין הרשאה למיקרופון. הקלד את התשובה.</string>
+    <string name="voice_math_could_not_start">המיקרופון לא נפתח. נסה שוב או הקלד.</string>
+    <string name="voice_math_unavailable">אין במכשיר זיהוי דיבור. הקלד את התשובה.</string>
+    <string name="voice_math_type_placeholder">או הקלד</string>
+    <string name="voice_math_check">בדוק</string>
+    <string name="alarm_edit_challenge_voice_math_easy">תרגיל בקול (קל)</string>
+    <string name="alarm_edit_challenge_voice_math_medium">תרגיל בקול (בינוני)</string>
+    <string name="alarm_edit_challenge_voice_math_hard">תרגיל בקול (קשה)</string>
+    <string name="alarm_edit_challenge_voice_math_description">אומרים את התוצאה בקול בעברית, או מקלידים.</string>
 </resources>

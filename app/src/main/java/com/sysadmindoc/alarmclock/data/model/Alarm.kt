@@ -235,7 +235,10 @@ data class Alarm(
             "DRAG_HARD",
             "BALANCE_EASY",
             "BALANCE_MEDIUM",
-            "BALANCE_HARD"
+            "BALANCE_HARD",
+            "VOICE_MATH_EASY",
+            "VOICE_MATH_MEDIUM",
+            "VOICE_MATH_HARD"
         )
         private val VALID_VIBRATION_PATTERNS = setOf(
             "default",

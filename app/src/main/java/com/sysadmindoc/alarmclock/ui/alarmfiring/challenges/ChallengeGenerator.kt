@@ -42,7 +42,10 @@ enum class ChallengeType {
     DRAG_HARD,       // גרירה — קשה
     BALANCE_EASY,    // מאזניים — קל
     BALANCE_MEDIUM,  // מאזניים — בינוני
-    BALANCE_HARD     // מאזניים — קשה
+    BALANCE_HARD,    // מאזניים — קשה
+    VOICE_MATH_EASY, // תרגיל שעונים עליו בקול בעברית — קל
+    VOICE_MATH_MEDIUM,
+    VOICE_MATH_HARD
 }
 
 sealed class Challenge {
@@ -54,6 +57,13 @@ sealed class Challenge {
         val expression: String,
         val answer: Int,
         val choices: List<Int>
+    ) : Challenge()
+
+    // תרגיל שעונים עליו בקול בעברית, או מקלידים
+    data class VoiceMathChallenge(
+        override val type: ChallengeType,
+        val expression: String,
+        val answer: Int
     ) : Challenge()
 
     // מאזניים: גוררים משקולות לצלחת הימנית עד שהמשקל שווה לצד השמאלי
@@ -453,6 +463,9 @@ object ChallengeGenerator {
         ChallengeType.BALANCE_EASY,
         ChallengeType.BALANCE_MEDIUM,
         ChallengeType.BALANCE_HARD -> DragBalanceGenerator.balance(type)
+        ChallengeType.VOICE_MATH_EASY,
+        ChallengeType.VOICE_MATH_MEDIUM,
+        ChallengeType.VOICE_MATH_HARD -> DragBalanceGenerator.voiceMath(type)
         ChallengeType.PUSH_UP -> Challenge.PushUpChallenge(requiredPushUps = 10)
         ChallengeType.PLANK_HOLD -> Challenge.PlankHoldChallenge(requiredSeconds = 30)
     }

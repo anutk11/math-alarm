@@ -377,6 +377,8 @@ class AlarmFiringViewModel @Inject constructor(
                             ChallengeType.DRAG_MEDIUM -> ChallengeType.DRAG_HARD
                             ChallengeType.BALANCE_EASY -> ChallengeType.BALANCE_MEDIUM
                             ChallengeType.BALANCE_MEDIUM -> ChallengeType.BALANCE_HARD
+                            ChallengeType.VOICE_MATH_EASY -> ChallengeType.VOICE_MATH_MEDIUM
+                            ChallengeType.VOICE_MATH_MEDIUM -> ChallengeType.VOICE_MATH_HARD
                             else -> type
                         }
                     }
@@ -617,6 +619,24 @@ class AlarmFiringViewModel @Inject constructor(
             proceedToNextChallenge()
         } else {
             val fresh = generateSequence { ChallengeGenerator.generate(current.type) as? Challenge.DragAnswerChallenge }
+                .take(5)
+                .firstOrNull { it.expression != current.expression }
+                ?: current
+            _uiState.value = _uiState.value.copy(
+                challenge = fresh,
+                wrongAttempts = _uiState.value.wrongAttempts + 1,
+                totalWrongAttempts = _uiState.value.totalWrongAttempts + 1
+            )
+        }
+    }
+
+    // תרגיל קולי: גם כאן טעות מחליפה את השאלה
+    fun submitVoiceMath(value: Int) {
+        val current = _uiState.value.challenge as? Challenge.VoiceMathChallenge ?: return
+        if (value == current.answer) {
+            proceedToNextChallenge()
+        } else {
+            val fresh = generateSequence { ChallengeGenerator.generate(current.type) as? Challenge.VoiceMathChallenge }
                 .take(5)
                 .firstOrNull { it.expression != current.expression }
                 ?: current

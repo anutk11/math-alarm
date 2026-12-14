@@ -137,6 +137,7 @@ import com.sysadmindoc.alarmclock.ui.alarmfiring.challenges.ChessMateChallengeVi
 import com.sysadmindoc.alarmclock.ui.alarmfiring.challenges.RsvpReadingChallengeView
 import com.sysadmindoc.alarmclock.ui.alarmfiring.challenges.DragAnswerChallengeView
 import com.sysadmindoc.alarmclock.ui.alarmfiring.challenges.BalanceChallengeView
+import com.sysadmindoc.alarmclock.ui.alarmfiring.challenges.VoiceMathChallengeView
 import com.sysadmindoc.alarmclock.ui.components.AppTextButton
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
@@ -1013,6 +1014,14 @@ fun AlarmFiringScreen(
                                 onSolved = viewModel::onBalanceSolved
                             )
                         }
+
+                        challenge is Challenge.VoiceMathChallenge -> {
+                            VoiceMathChallengeView(
+                                challenge = challenge,
+                                wrongAttempts = state.wrongAttempts,
+                                onAnswer = viewModel::submitVoiceMath
+                            )
+                        }
                     }
                 }
 
@@ -1369,6 +1378,7 @@ private fun Challenge?.headline(): String = stringResource(
         is Challenge.RsvpReadingChallenge -> R.string.firing_challenge_rsvp_title
         is Challenge.DragAnswerChallenge -> R.string.firing_challenge_drag_title
         is Challenge.BalanceChallenge -> R.string.firing_challenge_balance_title
+        is Challenge.VoiceMathChallenge -> R.string.firing_challenge_voice_math_title
     }
 )
 
@@ -1406,6 +1416,7 @@ private fun Challenge?.supportingText(): String = stringResource(
         is Challenge.RsvpReadingChallenge -> R.string.firing_challenge_rsvp_support
         is Challenge.DragAnswerChallenge -> R.string.firing_challenge_drag_support
         is Challenge.BalanceChallenge -> R.string.firing_challenge_balance_support
+        is Challenge.VoiceMathChallenge -> R.string.firing_challenge_voice_math_support
     }
 )
 
@@ -1442,6 +1453,7 @@ private fun Challenge?.statusDescription(): String = stringResource(
         is Challenge.RsvpReadingChallenge -> R.string.firing_challenge_rsvp_status
         is Challenge.DragAnswerChallenge -> R.string.firing_challenge_drag_status
         is Challenge.BalanceChallenge -> R.string.firing_challenge_balance_status
+        is Challenge.VoiceMathChallenge -> R.string.firing_challenge_voice_math_status
         null -> R.string.firing_challenge_none_status
     }
 )

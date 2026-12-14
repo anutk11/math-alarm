@@ -80,8 +80,8 @@ internal data class ArithmeticItem(val expression: String, val value: Int)
 internal object DragBalanceGenerator {
 
     fun levelOf(type: ChallengeType): Int = when (type) {
-        ChallengeType.DRAG_EASY, ChallengeType.BALANCE_EASY -> 0
-        ChallengeType.DRAG_HARD, ChallengeType.BALANCE_HARD -> 2
+        ChallengeType.DRAG_EASY, ChallengeType.BALANCE_EASY, ChallengeType.VOICE_MATH_EASY -> 0
+        ChallengeType.DRAG_HARD, ChallengeType.BALANCE_HARD, ChallengeType.VOICE_MATH_HARD -> 2
         else -> 1
     }
 
@@ -128,6 +128,11 @@ internal object DragBalanceGenerator {
             answer = v,
             choices = choices.toList().shuffled()
         )
+    }
+
+    fun voiceMath(type: ChallengeType): Challenge.VoiceMathChallenge {
+        val item = arithmetic(levelOf(type))
+        return Challenge.VoiceMathChallenge(type = type, expression = item.expression, answer = item.value)
     }
 
     fun balance(type: ChallengeType): Challenge.BalanceChallenge {
