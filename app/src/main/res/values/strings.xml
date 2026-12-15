@@ -2762,6 +2762,5 @@
     <string name="alarm_edit_challenge_voice_math_description">אומרים את התוצאה בקול בעברית, או מקלידים.</string>
     <string name="ringtone_file">From file</string>
     <string name="ringtone_file_failed">Couldn’t keep access to that file. Pick it again, or use From folder.</string>
-    <string name="luach_next_zman_today">Next time: %1$s, at %2$s.</string>
-    <string name="luach_next_zman_later">Next time: %1$s, tomorrow at %2$s.</string>
+    <string name="luach_next_zman">Next time: %1$s, %2$s.</string>
 </resources>

@@ -2421,8 +2421,7 @@
     <string name="bedtime_from_next_alarm_description">שעת השינה נקבעת לפי השעון הבא, פחות יעד השינה שלך.</string>
     <string name="ringtone_file">מקובץ</string>
     <string name="ringtone_file_failed">לא ניתן לשמור גישה לקובץ. בחר אותו שוב, או השתמש ב\"מתיקייה\".</string>
-    <string name="luach_next_zman_today">הזמן הקרוב: %1$s, בשעה %2$s.</string>
-    <string name="luach_next_zman_later">הזמן הקרוב: %1$s, מחר בשעה %2$s.</string>
+    <string name="luach_next_zman">הזמן הקרוב: %1$s, %2$s.</string>
     <plurals name="notif_snooze_countdown_minutes">
         <item quantity="one">דקה אחת</item>
         <item quantity="other">%1$d דקות</item>

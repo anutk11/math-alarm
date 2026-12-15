@@ -16,18 +16,30 @@ object LuachZmanim {
             if (!c.moveToFirst()) return@use null
             val label = c.getString(c.getColumnIndexOrThrow("label")).orEmpty().trim()
             if (label.isEmpty()) return@use null
-            val minute = c.getInt(c.getColumnIndexOrThrow("minute"))
-            val dayOffset = c.getInt(c.getColumnIndexOrThrow("day_offset"))
-            val hour24 = (minute / 60) % 24
-            val hour12 = if (hour24 % 12 == 0) 12 else hour24 % 12
-            val time = "%d:%02d".format(hour12, minute % 60)
-            context.getString(
-                if (dayOffset == 0) R.string.luach_next_zman_today else R.string.luach_next_zman_later,
-                speakable(label),
-                time
-            )
+            val atMillis = c.getLong(c.getColumnIndexOrThrow("at_millis"))
+            val minutesLeft = ((atMillis - System.currentTimeMillis() + 30_000L) / 60_000L).toInt().coerceAtLeast(0)
+            context.getString(R.string.luach_next_zman, speakable(label), inHowLong(minutesLeft))
         }
     }.getOrNull()
+
+    /** "בעוד 25 דקות", "בעוד שעתיים ו־10 דקות" וכו׳, בצורה שנשמעת טבעי בהקראה. */
+    internal fun inHowLong(totalMinutes: Int): String {
+        if (totalMinutes < 1) return "בעוד פחות מדקה"
+        val h = totalMinutes / 60
+        val m = totalMinutes % 60
+        val minutes = when (m) {
+            1 -> "דקה"
+            2 -> "שתי דקות"
+            else -> "$m דקות"
+        }
+        if (h == 0) return "בעוד $minutes"
+        val hours = when (h) {
+            1 -> "שעה"
+            2 -> "שעתיים"
+            else -> "$h שעות"
+        }
+        return if (m == 0) "בעוד $hours" else "בעוד $hours ו־$minutes"
+    }
 
     /** קיצורים כמו ק"ש ומג"א נקראים רע בהקראה; פורסים אותם למילים. */
     internal fun speakable(label: String): String {
