@@ -2339,7 +2339,9 @@ class AlarmService : Service() {
                 }
             }
         }
-        MorningAnnouncement.announce(app, text, weather)
+        // אחרי השעה והתאריך: הזמן הבא מלוח עיתים לבינה, אם הוא מותקן במכשיר
+        val spoken = listOfNotNull(text, LuachZmanim.spokenNext(app)).joinToString(" ")
+        MorningAnnouncement.announce(app, spoken, weather)
     }
 
     // F12: Launch morning briefing Activity

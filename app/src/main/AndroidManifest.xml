@@ -96,6 +96,8 @@
 
     <!-- Manufacturer Battery Killer Detection + Spotify ringtone visibility (Android 11+) -->
     <queries>
+        <!-- לוח עיתים לבינה: קריאת הזמן הבא להקראה אחרי כיבוי השעון -->
+        <provider android:authorities="il.luach.mobile.zmanim" />
         <!-- זיהוי דיבור: בלי זה, באנדרואיד 11 ומעלה האפליקציה לא מוצאת את שירות הזיהוי -->
         <intent>
             <action android:name="android.speech.RecognitionService" />
